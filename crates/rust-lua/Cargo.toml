@@ -1,0 +1,76 @@
+[package]
+name = "rust-lua"
+description = "A memory-safe Lua 5.5 interpreter written in Rust"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["lua", "interpreter", "scripting", "no_std"]
+categories = ["compilers", "no-std"]
+
+[features]
+default = ["std", "libs", "compiler"]
+# Enables the parts that need an operating system (io/os libraries, ...).
+std = ["dep:jiff"]
+# Individual standard libraries (the base library is always compiled in;
+# `io` and `os` are enabled by `std`).
+lib-package = []
+lib-coroutine = []
+lib-string = []
+lib-table = []
+lib-math = []
+lib-utf8 = []
+lib-debug = []
+# Enables every no_std standard library.
+libs = [
+    "lib-package",
+    "lib-coroutine",
+    "lib-string",
+    "lib-table",
+    "lib-math",
+    "lib-utf8",
+    "lib-debug",
+]
+# Enables the Lua source lexer, parser and bytecode compiler. Without it,
+# only precompiled binary chunks (`luac5.5` / `string.dump`) can be loaded;
+# text chunks fail with `ErrorKind::Syntax`.
+compiler = []
+# Counts every executed instruction and pair of consecutive instructions
+# (`Lua::opcode_stats`), for performance analysis. Off by default; without
+# it the interpreter loop is unchanged.
+opcode-stats = []
+
+[[example]]
+name = "embedding"
+required-features = ["compiler"]
+
+[dependencies]
+# The math functions without `std` (`core` has no `sin`, `exp`, `pow`, ...);
+# with `std` only the exact `frexp` and `ldexp`.
+libm = "0.2.16"
+
+# Local time and time zones for `os.date`/`os.time` (#13): the system time
+# zone (`TZ`, `/etc/localtime`) and the zoneinfo database, without `unsafe`
+# in this crate. Only with `std`.
+jiff = { version = "0.2.39", optional = true, default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo", "tzdb-bundle-platform"] }
+
+# Targets without atomic instructions (bare-metal RISC-V like `riscv32imc`,
+# the ESP32-C3) have no `core::sync::atomic::AtomicBool` or `alloc::sync::Arc`
+# (`crates/rust-lua/src/atomics.rs` falls back to these). On targets with
+# atomics none of this is compiled.
+#
+# `unsafe-assume-single-core` makes `portable-atomic` emulate the operations
+# by disabling interrupts with the privileged `csrrci` instruction on the
+# `mstatus` register, without the `critical-section` crate. It assumes a
+# single core in a privileged mode; the `esp-hal` crates make the same
+# assumption for these chips. A multi-core target without atomics would
+# need `critical-section` instead.
+[target.'cfg(not(target_has_atomic = "ptr"))'.dependencies]
+portable-atomic = { version = "1.12", default-features = false, features = ["unsafe-assume-single-core"] }
+# The `Arc` twin of `portable-atomic`.
+portable-atomic-util = { version = "0.2", default-features = false, features = ["alloc"] }
+
+[lints]
+workspace = true

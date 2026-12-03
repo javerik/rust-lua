@@ -1,0 +1,32 @@
+[workspace]
+resolver = "3"
+members = ["crates/rust-lua", "crates/rust-lua-cli", "xtask"]
+default-members = ["crates/rust-lua", "crates/rust-lua-cli"]
+
+[workspace.package]
+version = "2.0.0"
+edition = "2024"
+rust-version = "1.85"
+license = "MIT OR Apache-2.0"
+repository = "https://git.javerik.dev/opensource/rust-lua"
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+
+# Release builds of this workspace (the published CLI, `cargo xtask bench`,
+# `lua-tests --release`). Measured in docs/performance.md (#75, #76): fat LTO,
+# one codegen unit and no unwinding make the interpreter about 10% faster
+# (`panic = "abort"` alone about 8%: no unwinding cleanup in `State::execute`).
+# Profiles apply only to this workspace: crates that depend on `rust-lua`
+# keep their own settings, including unwinding.
+[profile.release]
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The release build plus debug info, for profilers (`cargo xtask bench --perf`
+# and `--callgrind`), so profiles show the code that is published.
+[profile.profiling]
+inherits = "release"
+debug = true
+strip = "none"

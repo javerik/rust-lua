@@ -1,0 +1,31 @@
+[package]
+name = "rust-lua-cli"
+description = "Command-line interpreter and REPL for rust-lua"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+readme = "../../README.md"
+keywords = ["lua", "interpreter", "repl", "cli"]
+categories = ["command-line-utilities", "compilers"]
+
+[[bin]]
+name = "rust-lua"
+path = "src/main.rs"
+
+[features]
+# Passes `opcode-stats` through to the library: with the environment
+# variable `RUST_LUA_OPCODE_STATS=<path>`, the interpreter writes the opcode
+# execution histogram as JSON to `<path>` when it exits.
+opcode-stats = ["rust-lua/opcode-stats"]
+
+[dependencies]
+ctrlc = "3.5.2"
+rust-lua = { path = "../rust-lua", version = "2.0.0" }
+# No default features: `with-dirs` would pull `home`, whose recent versions
+# need a newer Rust than the MSRV. The history path is computed here.
+rustyline = { version = "=15.0.0", default-features = false, features = ["with-file-history"] }
+
+[lints]
+workspace = true

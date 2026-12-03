@@ -1,0 +1,23 @@
+# Parts of the official Lua 5.5 test suite that `cargo xtask lua-tests` does not run.
+#
+# Format: one entry per line, blank lines and lines starting with `#` are ignored.
+#
+#   <file> <reason>                  The file does not run. A file named on the
+#                                    command line runs even if it is listed here.
+#   <file>:<first>-<last> <reason>   Lines <first> to <last> (1-based, inclusive)
+#                                    of the unpacked copy are replaced by empty
+#                                    lines, so later line numbers stay the same.
+#                                    This applies to every run of the file,
+#                                    including the one from all.lua. The harness
+#                                    fails if the range is outside the file.
+#
+# Only drivers, helper modules and parts that need the C API, the suite's C
+# libraries (libs/) or `ltests` belong here (see #1 and #17).
+
+bwcoercion.lua  Helper module loaded by bitwise.lua, not a test file.
+tracegc.lua     Helper module loaded by other test files, not a test file.
+heavy.lua       Manual stress test that all.lua does not run; it builds strings and tables until memory runs out (over 2 GB with the reference lua).
+
+attrib.lua:335-352  "testing external strings" loads the suite's C library lib2-v2 (libs/lib2-v2.so) for lib2.newstr; rust-lua cannot load C modules (#1).
+main.lua:251-253    Runs `lua -l lib2-v2`, which loads the suite's C library libs/lib2-v2.so; rust-lua cannot load C modules (#1).
+files.lua:801-801   sh -c 'kill -s HUP $$' yields signal 1 under dash (/bin/sh on Debian/Ubuntu), but files.lua expects exit status.

@@ -1,0 +1,10 @@
+# cargo-nextest configuration. CI runs `cargo xtask ci test`, which uses the
+# `ci` profile and uploads the JUnit report to GitLab (#25).
+
+[profile.ci]
+# Run every test, so the report lists all failures.
+fail-fast = false
+
+[profile.ci.junit]
+# Written to target/nextest/ci/junit.xml.
+path = "junit.xml"
