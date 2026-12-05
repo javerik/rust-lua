@@ -7,6 +7,39 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.2] - 2026-12-05
+
+A bug-fix release for embedders that cap the heap. A state built with `LuaBuilder::memory_limit`
+skipped the faster interpreter of 2.0.1 and ran calls and loops 2.4–2.9x slower than an unlimited
+state. It now runs as fast as an unlimited one, and the limit is enforced exactly as before. The
+2.0.1 slowdown of `table.sort` with a Lua comparator is partly recovered. Behaviour and the public
+API are unchanged.
+
+### Added
+
+- `cargo xtask bench --memory-limit <bytes>` also times `rust-lua` with a heap limit
+  (`LuaBuilder::memory_limit`) and reports *limit / no limit* per workload. The CLI reads the
+  limit from the new environment variable `RUST_LUA_MEMORY_LIMIT`. The new `bench/sort.lua` workload
+  times `table.sort` with a Lua comparator and with the default order (#111).
+- `cargo xtask bench-chart` draws the README's benchmark chart (`docs/benchmarks.svg`) from two
+  `cargo xtask bench --json` reports, the previous release and the current build (#111).
+
+### Fixed
+
+- A state built with `LuaBuilder::memory_limit` runs as fast as an unlimited one again. In 2.0.1 it
+  almost never entered the threaded VM, because the 256-slot register window was grown, and kept
+  across collections, only without a limit, and fast table and closure creation were off too.
+  Calls and loops were 2.4–2.9x slower than without a limit. The fast paths now check that their
+  growth fits under the limit and otherwise take the slow path, so the limit is enforced as before.
+  `cargo xtask bench --memory-limit 268435456`: limit / no limit 1.00x on the geometric mean
+  (`fib` 2.44x → 1.04x, `loops` 2.94x → 0.99x, `tables` 1.42x → 1.00x) (#111).
+- `table.sort` with a Lua comparator, which 2.0.1 made about 30 % slower than 2.0.0, is partly
+  back: a Lua function called from Rust (a comparator, a metamethod) now returns inside the
+  threaded VM instead of leaving it to redo the return in the switch loop. A 300k-element sort
+  with `function(a, b) return a > b end` takes 0.368 s (2.0.0: 0.300 s, 2.0.1: 0.394 s);
+  `bench/sort.lua` is within 7 % of 2.0.0. The rest is the fixed cost of entering the threaded VM
+  per call, tracked in #116 (#111).
+
 ## [2.0.1] - 2026-12-05
 
 A performance release: rust-lua 2.0.1 runs the `bench/` workloads 32% faster than 2.0.0 on the
@@ -260,7 +293,8 @@ reference"); most notably, C modules cannot be loaded.
 - Recursive `__tostring` calls through `string.format` stay within the 2 MiB Rust stack on the Rust 1.85 MSRV as well as stable: the non-re-entrant `luaL_tolstring` fallback no longer keeps its formatting temporaries alive across metamethod calls. Regression coverage includes bare/modified `%s` and `%q` in all collector modes (#48)
 - The pinned Lua 5.5 test suite, `cargo-nextest` and `cargo-llvm-cov` archives are cached in `.cache/` (outside `target/`, which CI only keeps for successful jobs) and GitLab CI saves that directory with `when: always`, so `lua-tests` no longer downloads the suite from `www.lua.org` on every pipeline. Downloads use a short connect timeout and a cached archive with a matching SHA-256 is reused; `--cache-dir` and `XTASK_CACHE_DIR` change the location (#53)
 
-[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.1...master
+[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.2...master
+[2.0.2]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.1...v2.0.2
 [2.0.1]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.0...v2.0.1
 [2.0.0]: https://git.javerik.dev/opensource/rust-lua/-/compare/v1.0.1...v2.0.0
 [1.0.1]: https://git.javerik.dev/opensource/rust-lua/-/compare/1.0.0...v1.0.1

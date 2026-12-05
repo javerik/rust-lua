@@ -1481,6 +1481,26 @@ impl State {
         }
     }
 
+    /// Finishes an `OP_RETURN0`/`OP_RETURN1` that the fast VM handed back
+    /// (a frame started by [`State::call`], or pending continuations) without
+    /// loading the frame's prototype for the slow loop: `Some(fresh)` if it
+    /// returned, `None` for any other instruction. A Lua function called
+    /// from Rust (a `table.sort` comparator, a metamethod) ends here on
+    /// every call (#111).
+    #[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+    #[inline(never)]
+    fn fast_exit_return(&mut self, f: &Frame, i: u32) -> Result<Option<bool>, LuaError> {
+        let op = match (i & 0x7f) as u8 {
+            op::Return1 => OpCode::Return1,
+            op::Return0 => OpCode::Return0,
+            _ => return Ok(None),
+        };
+        if self.thread.hooks.mask != 0 {
+            return Ok(None);
+        }
+        self.op_return(f, i, op).map(Some)
+    }
+
     /// `OP_RETURN`, `OP_RETURN0` and `OP_RETURN1`. Returns whether the
     /// finished frame was fresh.
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -1570,18 +1590,9 @@ impl State {
         }
         if f.base + 256 > self.thread.stack.len()
             && (self.thread_ref == self.main_thread || self.thread.stack.len() >= 64)
-            && self.heap.memory_limit().is_none()
             && f.base + 256 <= self.max_lua_stack + EXTRA_STACK
         {
-            let target = if f.base <= 8 {
-                264
-            } else {
-                (f.base + 512).max(self.thread.stack.len() + (self.thread.stack.len() >> 1))
-            };
-            let grow_to = target.min(self.max_lua_stack + EXTRA_STACK);
-            self.thread.stack.resize(grow_to, Value::Nil);
-            self.thread.refresh_extra_bytes();
-            self.heap.sync_running_thread(&self.thread);
+            self.grow_fast_window(f.base);
         }
         if f.base + 256 > self.thread.stack.len() {
             return None;
@@ -1631,6 +1642,31 @@ impl State {
             f,
             &mut ctx,
         ))
+    }
+
+    /// Grows the stack so the frame at `base` has the threaded VM's 256-slot
+    /// register window, unless that would exceed the memory limit (#111):
+    /// the growth is speculative, so it never collects or fails, and the
+    /// frame then runs in the switch VM. Out of line: it runs once per
+    /// window, not per instruction.
+    #[cfg(not(feature = "opcode-stats"))]
+    #[inline(never)]
+    fn grow_fast_window(&mut self, base: usize) {
+        let len = self.thread.stack.len();
+        let target = if base <= 8 {
+            264
+        } else {
+            (base + 512).max(len + (len >> 1))
+        };
+        let grow_to = target.min(self.max_lua_stack + EXTRA_STACK);
+        let extra = grow_to.saturating_sub(self.thread.stack.capacity()) * size_of::<Value>();
+        if !self.has_headroom(extra) {
+            return;
+        }
+        self.thread.stack.reserve_exact(grow_to - len);
+        self.thread.stack.resize(grow_to, Value::Nil);
+        self.thread.refresh_extra_bytes();
+        self.heap.sync_running_thread(&self.thread);
     }
 
     /// Loads the active Lua frame `ci` and ensures its prototype is in
@@ -1770,7 +1806,21 @@ impl State {
                                 ci -= 1;
                                 continue 'frame;
                             }
+                            #[cfg(not(debug_assertions))]
                             FastExit::SlowOp(si) => Some(si),
+                            // The threaded VM finishes fresh returns itself
+                            // (`FastExit::FreshReturn`); `exec_fast` bails.
+                            #[cfg(debug_assertions)]
+                            FastExit::SlowOp(si) => match self.fast_exit_return(&f, si)? {
+                                Some(true) => return Ok(()),
+                                Some(false) => {
+                                    ci -= 1;
+                                    continue 'frame;
+                                }
+                                None => Some(si),
+                            },
+                            #[cfg(not(debug_assertions))]
+                            FastExit::FreshReturn => return Ok(()),
                             #[cfg(not(debug_assertions))]
                             FastExit::WindowSwitch => {
                                 unreachable!("WindowSwitch is handled inside exec_threaded")
@@ -2240,6 +2290,10 @@ pub(super) enum FastExit {
     /// the 256-slot register window at the updated `vm.base`.
     #[cfg(not(debug_assertions))]
     WindowSwitch,
+    /// A frame started by `State::call` returned inside the threaded VM,
+    /// results in place: `execute` is done.
+    #[cfg(not(debug_assertions))]
+    FreshReturn,
 }
 
 /// Tight, unhooked inner dispatch loop operating on a 256-slot `[Value; 256]`
@@ -2310,7 +2364,11 @@ pub(super) fn fast_closure(
     base: usize,
     i: u32,
 ) -> Option<Value> {
-    if heap.memory_limit().is_some() || heap.debt() <= 256 {
+    // At most the closure and two new open upvalues (`nups <= 2` below).
+    const MAX_BYTES: usize = size_of::<LuaFunction>() + 2 * size_of::<Upvalue>();
+    // No collection due and room under the memory limit: the slow path's
+    // `check_gc` (and its `check_memory(0)`) would pass (#111).
+    if heap.debt() <= 256 || !heap.has_headroom(MAX_BYTES) {
         return None;
     }
     let bx = (i >> 15) as usize;
@@ -3656,7 +3714,7 @@ fn exec_fast(
                     return FastExit::SlowOp(i);
                 }
                 op32::NEWTABLE => {
-                    if ctx.no_gc_stress && heap.memory_limit().is_none() && (i & (1 << 15)) == 0 {
+                    if ctx.no_gc_stress && (i & (1 << 15)) == 0 {
                         let mut b = arg_vb(i) as usize;
                         let c = arg_vc(i) as usize;
                         if b > 0 {
@@ -3665,7 +3723,10 @@ fn exec_fast(
                         let est = core::mem::size_of::<Table>()
                             + c * core::mem::size_of::<Value>()
                             + b * 32;
-                        if heap.debt() > est as i64 {
+                        // No collection due and room under the memory limit:
+                        // the slow path's `check_memory`/`check_gc` would
+                        // both pass (#111).
+                        if heap.debt() > est as i64 && heap.has_headroom(est) {
                             let t = heap.alloc_table(c, b);
                             regs[((i >> 7) & 0xff) as usize] = Value::Table(t);
                             pc += 1; // skip EXTRAARG
@@ -3679,7 +3740,10 @@ fn exec_fast(
                 }
                 op32::SETLIST => {
                     let n = arg_vb(i) as usize;
-                    if n != 0 && (i & (1 << 15)) == 0 && heap.memory_limit().is_none() {
+                    // `table_set_list` keeps to the memory limit itself; on
+                    // `NoMemory` the slow path retries after an emergency
+                    // collection.
+                    if n != 0 && (i & (1 << 15)) == 0 {
                         let a = ((i >> 7) & 0xff) as usize;
                         if a + n < 256 {
                             if let Value::Table(h) = regs[a] {

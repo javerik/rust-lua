@@ -9,6 +9,7 @@
 use std::process::ExitCode;
 
 mod args;
+mod memlimit;
 mod repl;
 mod run;
 #[cfg(feature = "opcode-stats")]

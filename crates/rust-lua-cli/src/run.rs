@@ -16,11 +16,11 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use rust_lua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, StdLib, Value};
 
 use crate::args::{self, HAS_EXEC, HAS_I, HAS_NOENV, HAS_V, Options};
-use crate::repl;
+use crate::{memlimit, repl};
 
 /// The version line printed by `-v` and by the interactive mode
 /// (`print_version`): the crate version, the Lua release it follows and
-/// the reference's copyright, `rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C)
+/// the reference's copyright, `rust-lua 2.0.2 (Lua 5.5.1)  Copyright (C)
 /// 1994-2026 Lua.org, PUC-Rio`.
 fn version_line() -> String {
     let notice = rust_lua::LUA_COPYRIGHT
@@ -57,7 +57,13 @@ pub fn run(argv: &[String]) -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let mut lua = Lua::empty();
+    let mut lua = match memlimit::empty_state() {
+        Ok(lua) => lua,
+        Err(message) => {
+            eprintln!("{progname}: {message}");
+            return ExitCode::FAILURE;
+        }
+    };
     if options.flags & HAS_V != 0 {
         println!("{}", version_line());
     }

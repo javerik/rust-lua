@@ -26,6 +26,9 @@
 //!   (`report.md`, `results.json`). Ir is deterministic, unlike time, so the
 //!   ratio is comparable between machines and runs. Callgrind is about 50
 //!   times slower than a native run.
+//!
+//! With `--memory-limit`, rust-lua runs with `RUST_LUA_MEMORY_LIMIT` set, so
+//! both modes profile the memory-limited state.
 
 use std::fmt::Write as _;
 use std::fs;
@@ -34,7 +37,9 @@ use std::process::{Command, Output, Stdio};
 
 use serde_json::json;
 
-use super::{Mode, Options, Result, geometric_mean, rustc_version, version, write};
+use super::{
+    MEMORY_LIMIT_VAR, Mode, Options, Result, geometric_mean, rustc_version, version, write,
+};
 use crate::lua_tests::LUA_ENV_VARS;
 
 /// The Cargo profile the profiling modes build `rust-lua` with.
@@ -64,17 +69,24 @@ pub(super) struct Setup<'a> {
     pub work_dir: &'a Path,
     /// The arguments of the `compile` workload.
     pub compile_args: &'a [PathBuf],
+    /// `--memory-limit`: the heap limit rust-lua runs with.
+    pub memory_limit: Option<u64>,
 }
 
 impl Setup<'_> {
     /// A command for `program` in `bench/`, without the `LUA_*`
-    /// environment variables.
+    /// environment variables and with the heap limit of `--memory-limit`
+    /// (which the reference ignores).
     fn command(&self, program: impl AsRef<std::ffi::OsStr>) -> Command {
         let mut cmd = Command::new(program);
         cmd.current_dir(self.bench_dir).stdin(Stdio::null());
         for var in LUA_ENV_VARS {
             cmd.env_remove(var);
         }
+        match self.memory_limit {
+            Some(limit) => cmd.env(MEMORY_LIMIT_VAR, limit.to_string()),
+            None => cmd.env_remove(MEMORY_LIMIT_VAR),
+        };
         cmd
     }
 
@@ -156,6 +168,9 @@ pub(super) fn run(opts: &Options, setup: &Setup, workloads: &[String]) -> Result
         "rust-lua:  {} ({rust_lua_version}, `{CARGO_PROFILE}` profile)",
         setup.rust_lua.display()
     );
+    if let Some(limit) = setup.memory_limit {
+        println!("limit:     {MEMORY_LIMIT_VAR}={limit} (rust-lua runs with this heap limit)");
+    }
     match opts.mode {
         Mode::Perf => perf(setup, workloads),
         Mode::Callgrind => callgrind(setup, workloads, &reference_version, &rust_lua_version),
@@ -402,7 +417,13 @@ fn callgrind(
         results.push(counts);
     }
 
-    let markdown = callgrind_markdown(&results, reference_version, rust_lua_version);
+    let mut markdown = callgrind_markdown(&results, reference_version, rust_lua_version);
+    if let Some(limit) = setup.memory_limit {
+        let _ = write!(
+            markdown,
+            "\nrust-lua ran with `{MEMORY_LIMIT_VAR}={limit}` (`LuaBuilder::memory_limit`).\n"
+        );
+    }
     println!("\n{markdown}");
     write(&out_dir.join("report.md"), markdown.as_bytes())?;
     let ratios: Vec<f64> = results.iter().filter_map(Counts::ratio).collect();
@@ -411,6 +432,7 @@ fn callgrind(
         "rust_lua": rust_lua_version,
         "rustc": rustc_version(),
         "cargo_profile": CARGO_PROFILE,
+        "memory_limit": setup.memory_limit,
         "event": "Ir",
         "geometric_mean_ratio": geometric_mean(&ratios),
         "workloads": results.iter().map(|c| json!({

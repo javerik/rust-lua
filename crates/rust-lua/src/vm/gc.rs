@@ -61,6 +61,19 @@ impl State {
         self.heap.used_bytes(&self.thread)
     }
 
+    /// Whether `extra` more bytes fit under the memory limit without a
+    /// collection, counting the running thread's current stack; always
+    /// `true` without a limit. Unlike [`check_memory`](Self::check_memory)
+    /// it never collects or fails: speculative fast paths (stack windows,
+    /// #111) skip their growth when it is `false`.
+    #[inline(always)]
+    pub(crate) fn has_headroom(&self, extra: usize) -> bool {
+        match self.heap.memory_limit() {
+            None => true,
+            Some(limit) => self.used_memory().saturating_add(extra) <= limit,
+        }
+    }
+
     /// Checks that adding `extra` bytes stays within the configured memory
     /// limit (`luaM_malloc_` / `tryagain`). When no limit is configured this
     /// is a no-op. If the limit would be exceeded, runs an emergency full
@@ -431,7 +444,11 @@ impl State {
             running: Some(&self.thread),
         };
         f(&mut self.heap, &roots);
-        let min_stack = if self.heap.memory_limit().is_none() && self.thread.stack.len() >= 264 {
+        // Keep the threaded VM's register window (see `run_fast_step`) if the
+        // stack already has it: those bytes are counted, so keeping them
+        // cannot break a memory limit. An emergency collection gives them
+        // back, as `luaD_shrinkstack` would.
+        let min_stack = if !self.gc_emergency && self.thread.stack.len() >= 264 {
             264
         } else {
             0

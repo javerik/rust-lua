@@ -466,6 +466,24 @@ impl Heap {
             .map(|limit| limit.saturating_sub(self.total_bytes))
     }
 
+    /// Whether `extra` more bytes fit under the memory limit as it stands,
+    /// without a collection; always `true` without a limit.
+    ///
+    /// Fast paths that allocate or grow speculatively ask this first and
+    /// fall back to their slow path when it is `false`, so they never raise
+    /// `not enough memory` or run an emergency collection themselves (#111).
+    /// It counts [`total_bytes`](Self::total_bytes), which includes the
+    /// running thread's stack as of the last
+    /// [`sync_running_thread`](Self::sync_running_thread).
+    #[cfg(not(feature = "opcode-stats"))]
+    #[inline(always)]
+    pub(crate) fn has_headroom(&self, extra: usize) -> bool {
+        match self.memory_limit {
+            None => true,
+            Some(limit) => self.total_bytes.saturating_add(extra) <= limit,
+        }
+    }
+
     /// Counts `bytes` more allocated bytes: the next collection becomes due
     /// sooner (`luaM_realloc_`, which lowers `GCdebt`).
     pub(crate) fn account_alloc(&mut self, bytes: usize) {

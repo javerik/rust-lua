@@ -14,7 +14,7 @@ embeddable library crate and a `lua`-compatible command-line interpreter with a 
 
 ## Status
 
-**2.0.1** — a complete Lua 5.5.1 interpreter. The `rust-lua` CLI passes the
+**2.0.2** — a complete Lua 5.5.1 interpreter. The `rust-lua` CLI passes the
 [official Lua 5.5.1 test suite](https://www.lua.org/tests/) (`all.lua` and every file on its own);
 only the parts that load the suite's C library are skipped, because rust-lua cannot load C modules
 (see `tests/lua-5.5/skip.txt`). The known, intentional differences from the reference are listed in
@@ -106,7 +106,7 @@ on a single core in a privileged mode — the assumption the `esp-hal` crates ma
 ## Usage
 
 ```sh
-cargo run -p rust-lua-cli -- -v                       # rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio
+cargo run -p rust-lua-cli -- -v                       # rust-lua 2.0.2 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio
 cargo run -p rust-lua-cli -- script.lua a b           # runs a script with arguments
 cargo run -p rust-lua-cli -- -e 'print(6 * 7)'        # runs a statement
 cargo run -p rust-lua-cli -- -i                       # starts the REPL
@@ -192,15 +192,16 @@ the timeout writes no profile and is reported as failing, as without coverage.
 
 ### Benchmarks
 
-![rust-lua 2.0.1 vs. reference Lua 5.5.1 benchmark comparison](docs/benchmarks.svg)
+![rust-lua 2.0.2 vs. reference Lua 5.5.1 benchmark comparison](docs/benchmarks.svg)
 
 ```sh
 cargo xtask bench                      # every workload, 5 timed runs each
 cargo xtask bench fib nbody --runs 10  # selected workloads
+cargo xtask bench --memory-limit 268435456  # also with a 256 MiB heap limit
 ```
 
 `cargo xtask bench` compares the release build of `rust-lua` with the reference Lua 5.5.1. Each
-script in `bench/` (calls, loops, tables, strings, closures, metatables, coroutines, allocation,
+script in `bench/` (calls, loops, tables, `table.sort`, strings, closures, metatables, coroutines, allocation,
 `nbody`, `spectralnorm`, `binarytrees`, and `compile`, which only `load`s the files of the official
 test suite) runs in a fresh process with both interpreters, after a warm-up run. The task prints a
 Markdown table with the median wall-clock times and the `rust-lua / reference` ratio per workload
@@ -210,9 +211,19 @@ fails. The reference is `lua5.5` from `PATH`; without it (or with `--build-refer
 Lua 5.5.1 source release is downloaded into `.cache/bench/` and built with `make posix`, which
 needs `make` and a C compiler. `--reference <path>` uses another interpreter.
 
-The chart above shows median ratios on x86_64 Linux (`cargo xtask bench --runs 5 --warmup 1`,
-2.0.1 reaching **0.97x** geometric mean vs. Lua 5.5.1, down from 1.42x in 2.0.0; exact timings
-depend on the machine and full numbers are in [CHANGELOG.md](CHANGELOG.md)). The manual `bench`
+Embedders often cap the heap with `LuaBuilder::memory_limit`, and the interpreter can take a
+different path then. `--memory-limit <bytes>` times `rust-lua` a second time per workload with that
+limit and adds the columns *rust-lua (limit)* and *limit / no limit* (with its geometric mean) to
+both reports. The limit reaches the CLI through the environment variable
+`RUST_LUA_MEMORY_LIMIT=<bytes>`, which also works on its own (`RUST_LUA_MEMORY_LIMIT=1048576
+rust-lua script.lua`) and which `-E` does not ignore. With `--perf` or `--callgrind`, the
+memory-limited state is profiled instead.
+
+The chart above shows median ratios on x86_64 Linux (`cargo xtask bench --runs 5 --warmup 1`)
+for 2.0.2 against 2.0.1: **1.00x** geometric mean vs. Lua 5.5.1 over all 13 workloads (0.99x over
+the 12 that 2.0.1 also had, as in 2.0.1, which came down from 1.42x in 2.0.0). Exact timings depend
+on the machine; full numbers are in [CHANGELOG.md](CHANGELOG.md). `cargo xtask bench-chart` draws
+the chart from two `cargo xtask bench --json` reports (`--help` for how). The manual `bench`
 job in GitLab CI runs the task on a CI runner and keeps the report as an artifact for four weeks.
 [`docs/performance.md`](docs/performance.md) analyses where rust-lua 1.0.0 originally lost time
 against the reference (2.6x on the geometric mean), workload by workload, and links the follow-up
@@ -304,7 +315,7 @@ suite included. It uploads both files to the project's generic package registry,
   the paths in `.upstream-exclude`, as one squash commit on `main` of
   [github.com/javerik/rust-lua](https://github.com/javerik/rust-lua), plus the tag. To release, bump
   the version, move the `[Unreleased]` entries to a dated `## [X.Y.Z]` section, merge, then tag
-  `master` (`git tag v2.0.1 && git push origin v2.0.1`) and press play on both manual jobs.
+  `master` (`git tag v2.0.2 && git push origin v2.0.2`) and press play on both manual jobs.
 
 Other branches and merge requests keep only the job artifact (one week).
 

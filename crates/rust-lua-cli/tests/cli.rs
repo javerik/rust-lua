@@ -21,7 +21,7 @@ struct Output {
 
 /// The environment variables that would change the interpreter's
 /// behaviour; the tests control them one by one.
-const ENVIRONMENT: [&str; 7] = [
+const ENVIRONMENT: [&str; 8] = [
     "LUA_INIT",
     "LUA_INIT_5_5",
     "LUA_PATH",
@@ -29,6 +29,7 @@ const ENVIRONMENT: [&str; 7] = [
     "LUA_CPATH",
     "LUA_CPATH_5_5",
     "LUA_READLINELIB",
+    "RUST_LUA_MEMORY_LIMIT",
 ];
 
 /// A command for the binary with a clean environment and `argv[0]` set to
@@ -99,7 +100,7 @@ fn temp_dir() -> PathBuf {
 }
 
 /// The version line, which `-v`, `-i` and the interactive mode print.
-const VERSION: &str = "rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
+const VERSION: &str = "rust-lua 2.0.2 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
 
 /// The usage message of `print_usage` with `rust-lua` as the program name.
 const USAGE: &str = "usage: rust-lua [options] [script [args]]
@@ -271,6 +272,33 @@ fn a_missing_script_is_an_error() {
         "rust-lua: cannot open no-such-script.lua: No such file or directory\n"
     );
     assert_eq!(output.code, 1);
+}
+
+#[test]
+fn memory_limit_from_the_environment() {
+    let grow = "local t = {} for i = 1, 1e6 do t[i] = i end print(#t)";
+    let output = run(&["-e", grow], "");
+    assert_eq!((output.stdout.as_str(), output.code), ("1000000\n", 0));
+
+    // 1 MiB is enough to start the interpreter but not for a million slots.
+    let limited = |value: &str, args: &[&str]| {
+        run_with(build(args, &[("RUST_LUA_MEMORY_LIMIT", value)], None), "")
+    };
+    let output = limited("1048576", &["-e", grow]);
+    assert_eq!(output.stderr, "rust-lua: not enough memory\n");
+    assert_eq!(output.code, 1);
+    let output = limited("1048576", &["-e", "print(pcall(string.rep, 'x', 1 << 21))"]);
+    assert_eq!(output.stdout, "false\tnot enough memory\n");
+    // `-E` ignores only the `LUA_*` variables.
+    let output = limited("1048576", &["-E", "-e", grow]);
+    assert_eq!(output.stderr, "rust-lua: not enough memory\n");
+
+    let output = limited("256M", &["-e", "print(1)"]);
+    assert_eq!(
+        output.stderr,
+        "rust-lua: invalid RUST_LUA_MEMORY_LIMIT value '256M' (expected a number of bytes)\n"
+    );
+    assert_eq!((output.stdout.as_str(), output.code), ("", 1));
 }
 
 #[test]

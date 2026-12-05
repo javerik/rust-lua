@@ -41,6 +41,7 @@ section "Opcode statistics"):
 cargo xtask bench                                  # timing: 5 runs after 1 warm-up, median
 cargo xtask bench --callgrind                      # instructions (Ir) of both interpreters
 cargo xtask bench --perf                           # perf samples, top lists, folded stacks
+cargo xtask bench --memory-limit 268435456         # also time rust-lua with a 256 MiB heap limit
 cargo build --release -p rust-lua-cli --features opcode-stats
 RUST_LUA_OPCODE_STATS=<workload>.json target/release/rust-lua bench/<workload>.lua   # histogram
 ```

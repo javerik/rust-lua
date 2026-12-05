@@ -340,7 +340,11 @@ later issue.
   skipping any message handler and producing no traceback (`ErrorKind::Memory`). Because the limit
   applies to an estimate (arena slab growth and small allocations between checks are not included),
   real memory usage can overshoot transiently by a bounded margin, and a real failure of Rust's
-  global allocator elsewhere still aborts the process.
+  global allocator elsewhere still aborts the process. The speculative fast paths (the threaded
+  VM's 256-slot register window, kept across collections; fast `OP_NEWTABLE`, `OP_SETLIST`,
+  `OP_CLOSURE` and coroutine resume) also run under a limit: they first ask `has_headroom`
+  whether their growth fits, and otherwise leave the work to the slow path. So they never collect
+  or fail themselves, and an emergency collection still gives the window back (#111).
 
 ## Debug hooks
 

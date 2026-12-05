@@ -18,8 +18,13 @@
 //! The report is a Markdown table (printed and written to `--markdown`) and a
 //! JSON file with every sample (`--json`).
 //!
+//! `--memory-limit <bytes>` also times rust-lua with that heap limit
+//! (`LuaBuilder::memory_limit`, set through the CLI's [`MEMORY_LIMIT_VAR`])
+//! and reports it next to the unlimited run, as `limit / no limit`. Every
+//! other run gets the variable removed from its environment.
+//!
 //! `--perf` and `--callgrind` profile the workloads instead of timing them;
-//! see [`profile`].
+//! see [`profile`]. With `--memory-limit` they profile the limited state.
 
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -28,6 +33,7 @@ use std::time::{Duration, Instant};
 
 use serde_json::json;
 
+pub mod chart;
 mod profile;
 
 use crate::download;
@@ -46,6 +52,8 @@ const LUA_NAME: &str = "lua-5.5.1";
 const BENCH_DIR: &str = "bench";
 /// The workload that gets the test-suite files as arguments.
 const COMPILE: &str = "compile";
+/// The CLI's environment variable for a heap limit in bytes.
+const MEMORY_LIMIT_VAR: &str = "RUST_LUA_MEMORY_LIMIT";
 
 const USAGE: &str = "\
 Usage: cargo xtask bench [options] [WORKLOAD ...]
@@ -60,6 +68,9 @@ Options:
   --reference <PATH>    Reference interpreter (default: `lua5.5` from PATH,
                         else the pinned Lua 5.5.1 source release, built)
   --build-reference     Always build the pinned Lua 5.5.1 source release
+  --memory-limit <B>    Also time rust-lua with a heap limit of B bytes
+                        (RUST_LUA_MEMORY_LIMIT) and report limit / no limit;
+                        with --perf or --callgrind, profile the limited state
   --json <PATH>         JSON report (default: target/bench/results.json)
   --markdown <PATH>     Markdown report (default: target/bench/report.md)
   --perf                Profile rust-lua with `perf record` instead of timing
@@ -92,6 +103,7 @@ struct Options {
     warmup: usize,
     reference: Option<PathBuf>,
     build_reference: bool,
+    memory_limit: Option<u64>,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
     mode: Mode,
@@ -104,6 +116,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
         warmup: 1,
         reference: None,
         build_reference: false,
+        memory_limit: None,
         json: None,
         markdown: None,
         mode: Mode::Time,
@@ -118,12 +131,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
         opts.mode = mode;
         Ok(())
     };
-    let count = |flag: &str, value: Option<String>| -> Result<usize> {
+    fn count<T: std::str::FromStr>(flag: &str, value: Option<String>) -> Result<T> {
         let value = value.ok_or(format!("{flag} needs a number"))?;
         value
             .parse()
             .map_err(|_| format!("invalid {flag} value `{value}`"))
-    };
+    }
     let mut args = args.into_iter();
     while let Some(arg) = args.next() {
         match arg.as_str() {
@@ -138,6 +151,9 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
                 opts.reference = Some(PathBuf::from(path));
             }
             "--build-reference" => opts.build_reference = true,
+            "--memory-limit" => {
+                opts.memory_limit = Some(count("--memory-limit", args.next())?);
+            }
             "--perf" => set_mode(&mut opts, Mode::Perf, "--perf")?,
             "--callgrind" => set_mode(&mut opts, Mode::Callgrind, "--callgrind")?,
             "--json" => opts.json = Some(args.next().ok_or("--json needs a path")?.into()),
@@ -152,6 +168,9 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
     }
     if opts.runs == 0 {
         return Err("--runs must be at least 1".into());
+    }
+    if opts.memory_limit == Some(0) {
+        return Err("--memory-limit must be at least 1".into());
     }
     if opts.build_reference && opts.reference.is_some() {
         return Err("--build-reference cannot be combined with --reference".into());
@@ -175,6 +194,8 @@ struct Outcome {
     description: String,
     reference: Samples,
     rust_lua: Samples,
+    /// rust-lua with `--memory-limit`, if asked for.
+    rust_lua_limited: Option<Samples>,
     /// Why the workload failed: an error of either side or different outputs.
     error: Option<String>,
 }
@@ -213,6 +234,7 @@ pub fn run(args: Vec<String>) -> Result<bool> {
             bench_dir: &bench_dir,
             work_dir: &work_dir,
             compile_args: &compile_args,
+            memory_limit: opts.memory_limit,
         };
         return profile::run(&opts, &setup, &workloads);
     }
@@ -221,26 +243,27 @@ pub fn run(args: Vec<String>) -> Result<bool> {
     let rust_lua_version = version(&rust_lua);
     println!("reference: {} ({reference_version})", reference.display());
     println!("rust-lua:  {} ({rust_lua_version})", rust_lua.display());
+    if let Some(limit) = opts.memory_limit {
+        println!("limit:     {MEMORY_LIMIT_VAR}={limit}");
+    }
 
     let mut outcomes = Vec::new();
     for name in &workloads {
         let script = bench_dir.join(format!("{name}.lua"));
         let args: &[PathBuf] = if name == COMPILE { &compile_args } else { &[] };
         print!("{name}: ");
-        let reference = measure(&reference, &script, args, &bench_dir, &opts);
+        let reference = measure(&reference, &script, args, &bench_dir, &opts, None);
         print!("lua5.5 {}, ", fmt_secs(median(&reference.times)));
-        let rust_lua = measure(&rust_lua, &script, args, &bench_dir, &opts);
-        println!("rust-lua {}", fmt_secs(median(&rust_lua.times)));
-        let error = match (&reference.error, &rust_lua.error) {
-            (Some(e), _) => Some(format!("reference: {e}")),
-            (None, Some(e)) => Some(format!("rust-lua: {e}")),
-            (None, None) if reference.stdout != rust_lua.stdout => Some(format!(
-                "different output: reference printed {:?}, rust-lua printed {:?}",
-                String::from_utf8_lossy(&reference.stdout),
-                String::from_utf8_lossy(&rust_lua.stdout),
-            )),
-            (None, None) => None,
-        };
+        let rust_lua_limited = opts
+            .memory_limit
+            .map(|limit| measure(&rust_lua, &script, args, &bench_dir, &opts, Some(limit)));
+        let rust_lua = measure(&rust_lua, &script, args, &bench_dir, &opts, None);
+        print!("rust-lua {}", fmt_secs(median(&rust_lua.times)));
+        if let Some(limited) = &rust_lua_limited {
+            print!(", with limit {}", fmt_secs(median(&limited.times)));
+        }
+        println!();
+        let error = outcome_error(&reference, &rust_lua, rust_lua_limited.as_ref());
         if let Some(error) = &error {
             eprintln!("{name}: FAILED: {error}");
         }
@@ -249,6 +272,7 @@ pub fn run(args: Vec<String>) -> Result<bool> {
             name: name.clone(),
             reference,
             rust_lua,
+            rust_lua_limited,
             error,
         });
     }
@@ -273,6 +297,36 @@ pub fn run(args: Vec<String>) -> Result<bool> {
         json_path.display()
     );
     Ok(outcomes.iter().all(|o| o.error.is_none()))
+}
+
+/// Why a workload failed: an error of any run, or outputs that differ from
+/// the reference's.
+fn outcome_error(
+    reference: &Samples,
+    rust_lua: &Samples,
+    limited: Option<&Samples>,
+) -> Option<String> {
+    if let Some(e) = &reference.error {
+        return Some(format!("reference: {e}"));
+    }
+    let sides = [
+        ("rust-lua", Some(rust_lua)),
+        ("rust-lua with limit", limited),
+    ];
+    for (name, samples) in sides {
+        let Some(samples) = samples else { continue };
+        if let Some(e) = &samples.error {
+            return Some(format!("{name}: {e}"));
+        }
+        if samples.stdout != reference.stdout {
+            return Some(format!(
+                "different output: reference printed {:?}, {name} printed {:?}",
+                String::from_utf8_lossy(&reference.stdout),
+                String::from_utf8_lossy(&samples.stdout),
+            ));
+        }
+    }
+    None
 }
 
 /// The workloads in `dir`: the names of its `*.lua` files, sorted.
@@ -417,8 +471,16 @@ fn version(lua: &Path) -> String {
 }
 
 /// Runs `script` with `lua` `opts.warmup + opts.runs` times and times the
-/// last `opts.runs`. Stops at the first failing run.
-fn measure(lua: &Path, script: &Path, args: &[PathBuf], dir: &Path, opts: &Options) -> Samples {
+/// last `opts.runs`, with [`MEMORY_LIMIT_VAR`] set to `limit` (else removed).
+/// Stops at the first failing run.
+fn measure(
+    lua: &Path,
+    script: &Path,
+    args: &[PathBuf],
+    dir: &Path,
+    opts: &Options,
+    limit: Option<u64>,
+) -> Samples {
     let mut samples = Samples::default();
     for i in 0..opts.warmup + opts.runs {
         let mut cmd = Command::new(lua);
@@ -429,6 +491,10 @@ fn measure(lua: &Path, script: &Path, args: &[PathBuf], dir: &Path, opts: &Optio
         for var in LUA_ENV_VARS {
             cmd.env_remove(var);
         }
+        match limit {
+            Some(limit) => cmd.env(MEMORY_LIMIT_VAR, limit.to_string()),
+            None => cmd.env_remove(MEMORY_LIMIT_VAR),
+        };
         let start = Instant::now();
         let output = cmd.output();
         let elapsed = start.elapsed();
@@ -482,12 +548,27 @@ fn geometric_mean(ratios: &[f64]) -> Option<f64> {
 
 /// `rust-lua / reference` of the medians, for a workload that succeeded.
 fn ratio(outcome: &Outcome) -> Option<f64> {
+    median_ratio(outcome, &outcome.rust_lua, &outcome.reference)
+}
+
+/// `limited / unlimited` rust-lua medians, for a workload that succeeded
+/// with `--memory-limit`.
+fn limit_ratio(outcome: &Outcome) -> Option<f64> {
+    median_ratio(
+        outcome,
+        outcome.rust_lua_limited.as_ref()?,
+        &outcome.rust_lua,
+    )
+}
+
+/// `numerator / denominator` of the medians, unless the workload failed.
+fn median_ratio(outcome: &Outcome, numerator: &Samples, denominator: &Samples) -> Option<f64> {
     if outcome.error.is_some() {
         return None;
     }
-    let reference = median(&outcome.reference.times).as_secs_f64();
-    let rust_lua = median(&outcome.rust_lua.times).as_secs_f64();
-    (reference > 0.0).then(|| rust_lua / reference)
+    let numerator = median(&numerator.times).as_secs_f64();
+    let denominator = median(&denominator.times).as_secs_f64();
+    (denominator > 0.0).then(|| numerator / denominator)
 }
 
 fn fmt_secs(d: Duration) -> String {
@@ -507,27 +588,55 @@ fn markdown_report(
          reference (lower is better).\n\n",
         opts.runs, opts.warmup
     );
-    md += "| Workload | What | Reference | rust-lua | Ratio |\n|---|---|---:|---:|---:|\n";
-    let mut ratios = Vec::new();
-    for o in outcomes {
-        let ratio_cell = match (ratio(o), &o.error) {
-            (Some(r), _) => {
-                ratios.push(r);
-                format!("{r:.2}x")
-            }
-            (None, Some(_)) => "FAILED".into(),
-            (None, None) => "-".into(),
-        };
+    let limited = opts.memory_limit.is_some();
+    if let Some(limit) = opts.memory_limit {
         md += &format!(
-            "| `{}` | {} | {} | {} | {ratio_cell} |\n",
+            "rust-lua (limit) runs with `{MEMORY_LIMIT_VAR}={limit}` \
+             (`LuaBuilder::memory_limit`); limit / no limit = rust-lua (limit) / rust-lua.\n\n"
+        );
+        md += "| Workload | What | Reference | rust-lua | Ratio | rust-lua (limit) | \
+               Limit / no limit |\n|---|---|---:|---:|---:|---:|---:|\n";
+    } else {
+        md += "| Workload | What | Reference | rust-lua | Ratio |\n|---|---|---:|---:|---:|\n";
+    }
+    let mut ratios = Vec::new();
+    let mut limit_ratios = Vec::new();
+    let ratio_cell = |r: Option<f64>, o: &Outcome, all: &mut Vec<f64>| match (r, &o.error) {
+        (Some(r), _) => {
+            all.push(r);
+            format!("{r:.2}x")
+        }
+        (None, Some(_)) => "FAILED".to_owned(),
+        (None, None) => "-".to_owned(),
+    };
+    for o in outcomes {
+        md += &format!(
+            "| `{}` | {} | {} | {} | {} |",
             o.name,
             o.description,
             fmt_secs(median(&o.reference.times)),
             fmt_secs(median(&o.rust_lua.times)),
+            ratio_cell(ratio(o), o, &mut ratios),
         );
+        if limited {
+            let times = o.rust_lua_limited.as_ref().map_or(&[][..], |s| &s.times);
+            md += &format!(
+                " {} | {} |",
+                fmt_secs(median(times)),
+                ratio_cell(limit_ratio(o), o, &mut limit_ratios),
+            );
+        }
+        md += "\n";
     }
-    if let Some(mean) = geometric_mean(&ratios) {
-        md += &format!("| **Geometric mean** | | | | **{mean:.2}x** |\n");
+    let mean = |r: &[f64]| geometric_mean(r).map_or_else(String::new, |m| format!("**{m:.2}x**"));
+    if limited && !(ratios.is_empty() && limit_ratios.is_empty()) {
+        md += &format!(
+            "| **Geometric mean** | | | | {} | | {} |\n",
+            mean(&ratios),
+            mean(&limit_ratios)
+        );
+    } else if !ratios.is_empty() {
+        md += &format!("| **Geometric mean** | | | | {} |\n", mean(&ratios));
     }
     for o in outcomes {
         if let Some(error) = &o.error {
@@ -553,19 +662,24 @@ fn json_report(
         })
     };
     let ratios: Vec<f64> = outcomes.iter().filter_map(ratio).collect();
+    let limit_ratios: Vec<f64> = outcomes.iter().filter_map(limit_ratio).collect();
     json!({
         "reference": reference_version,
         "rust_lua": rust_lua_version,
         "rustc": rustc_version(),
         "runs": opts.runs,
         "warmup": opts.warmup,
+        "memory_limit": opts.memory_limit,
         "geometric_mean_ratio": geometric_mean(&ratios),
+        "geometric_mean_limit_ratio": geometric_mean(&limit_ratios),
         "workloads": outcomes.iter().map(|o| json!({
             "name": o.name,
             "description": o.description,
             "reference": side(&o.reference),
             "rust_lua": side(&o.rust_lua),
+            "rust_lua_limited": o.rust_lua_limited.as_ref().map(side),
             "ratio": ratio(o),
+            "limit_ratio": limit_ratio(o),
             "error": o.error,
         })).collect::<Vec<_>>(),
     })
@@ -619,6 +733,15 @@ mod tests {
         assert!(parse_args(strings(&["--runs", "x"])).is_err());
         assert!(parse_args(strings(&["--bogus"])).is_err());
         assert!(parse_args(strings(&["--build-reference", "--reference", "lua"])).is_err());
+        assert_eq!(opts.memory_limit, None);
+        let limited = parse_args(strings(&["--memory-limit", "268435456", "fib"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(limited.memory_limit, Some(268_435_456));
+        assert_eq!(limited.workloads, ["fib"]);
+        assert!(parse_args(strings(&["--memory-limit"])).is_err());
+        assert!(parse_args(strings(&["--memory-limit", "256M"])).is_err());
+        assert!(parse_args(strings(&["--memory-limit", "0"])).is_err());
         assert_eq!(opts.mode, Mode::Time);
         let perf = parse_args(strings(&["--perf", "fib"])).unwrap().unwrap();
         assert_eq!(

@@ -430,3 +430,61 @@ print("pack", ok2, err2)
         "vatab\tfalse\tnot enough memory\npack\tfalse\tnot enough memory\n",
     );
 }
+
+/// A memory-limited state gets the threaded VM's 256-slot register window
+/// when it fits under the limit, and keeps it across collections, like an
+/// unlimited one (#111). Without it every frame ran in the switch VM.
+#[test]
+fn limited_state_keeps_the_fast_register_window() {
+    let mut state = limited_state(GcMode::Normal, 1024 * 1024);
+    let (out, err) = run_on(
+        &mut state,
+        "local function f(n) if n == 0 then return 0 end return n + f(n - 1) end\n\
+         print(f(100))\n\
+         collectgarbage()\n\
+         print(f(10))",
+    );
+    assert_eq!(err, None);
+    assert_eq!(out, "5050\n55\n");
+    assert!(
+        state.thread.stack.len() >= 264,
+        "stack shrank below the window: {}",
+        state.thread.stack.len()
+    );
+    assert!(state.used_memory() <= state.heap.memory_limit().unwrap());
+}
+
+/// With too little headroom the fast paths step aside without an error
+/// (the window is not grown, tables and closures go through the slow
+/// path), and the slow path raises the usual `not enough memory` (#111).
+#[test]
+fn fast_paths_without_headroom_fall_back_to_the_slow_path() {
+    // Enough to run the snippet, too little for the 4.1 KiB register window.
+    const HEADROOM: usize = 4 * 1024;
+    let mut state = limited_state(GcMode::Normal, HEADROOM);
+    let (out, err) = run_on(
+        &mut state,
+        "local function f(n) return n == 0 and 0 or f(n - 1) end f(20)",
+    );
+    assert_eq!((out.as_str(), err), ("", None));
+    assert!(
+        state.thread.stack.len() < 264,
+        "window grown past the limit"
+    );
+    check_all_modes(
+        HEADROOM,
+        "local ok, err = pcall(function()\n\
+             local t = {} for i = 1, 100000 do t[i] = {i, i + 1} end\n\
+         end)\n\
+         print('tables', ok, err)",
+        "tables\tfalse\tnot enough memory\n",
+    );
+    check_all_modes(
+        HEADROOM,
+        "local ok, err = pcall(function()\n\
+             local t = {} for i = 1, 100000 do t[i] = function() return i end end\n\
+         end)\n\
+         print('closures', ok, err)",
+        "closures\tfalse\tnot enough memory\n",
+    );
+}

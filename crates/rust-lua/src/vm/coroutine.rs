@@ -247,9 +247,13 @@ impl State {
     #[cfg_attr(debug_assertions, inline(never))]
     fn try_prep_fast_yield_resume(&mut self, narg: usize) -> Result<bool, LuaError> {
         if self.thread.stack.len() < 264
-            && self.heap.memory_limit().is_none()
             && 264 <= self.max_lua_stack + EXTRA_STACK
+            && self.has_headroom(
+                264usize.saturating_sub(self.thread.stack.capacity()) * size_of::<Value>(),
+            )
         {
+            let len = self.thread.stack.len();
+            self.thread.stack.reserve_exact(264 - len);
             self.thread.stack.resize(264, Value::Nil);
             self.thread.refresh_extra_bytes();
             self.heap.sync_running_thread(&self.thread);

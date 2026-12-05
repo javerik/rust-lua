@@ -21,6 +21,8 @@ Tasks:
               (`cargo xtask lua-tests --help` for options)
   bench       Compare the speed of rust-lua with the reference Lua 5.5.1
               (`cargo xtask bench --help` for options)
+  bench-chart Draw the README's benchmark chart (docs/benchmarks.svg) from
+              two `bench --json` reports (`cargo xtask bench-chart --help`)
   help        Show this message";
 
 fn main() -> ExitCode {
@@ -29,6 +31,7 @@ fn main() -> ExitCode {
         Some("ci") => exit_code("ci", ci::run(args.collect())),
         Some("lua-tests") => exit_code("lua-tests", lua_tests::run(args.collect())),
         Some("bench") => exit_code("bench", bench::run(args.collect())),
+        Some("bench-chart") => exit_code("bench-chart", bench::chart::run(args.collect())),
         Some("help" | "-h" | "--help") | None => {
             println!("{USAGE}");
             ExitCode::SUCCESS

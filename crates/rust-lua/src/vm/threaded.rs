@@ -1616,14 +1616,16 @@ fn op_newtable(
     vm: &mut FastVm<'_, '_, '_>,
 ) {
     let s = &mut *vm.s;
-    if s.ctx.no_gc_stress && s.heap.memory_limit().is_none() && (i & (1 << 15)) == 0 {
+    if s.ctx.no_gc_stress && (i & (1 << 15)) == 0 {
         let mut b = arg_vb(i) as usize;
         let c = arg_vc(i) as usize;
         if b > 0 {
             b = 1 << (b - 1);
         }
         let est = core::mem::size_of::<Table>() + c * core::mem::size_of::<Value>() + b * 32;
-        if s.heap.debt() > est as i64 {
+        // No collection due and room under the memory limit: the slow path's
+        // `check_memory`/`check_gc` would both pass (#111).
+        if s.heap.debt() > est as i64 && s.heap.has_headroom(est) {
             let t = s.heap.alloc_table(c, b);
             regs[((i >> 7) & 0xff) as usize] = Value::Table(t);
             return dispatch(regs, code, pc + 1, vm); // skip EXTRAARG
@@ -1640,7 +1642,9 @@ fn op_setlist(
     vm: &mut FastVm<'_, '_, '_>,
 ) {
     let n = arg_vb(i) as usize;
-    if n != 0 && (i & (1 << 15)) == 0 && vm.s.heap.memory_limit().is_none() {
+    // `table_set_list` keeps to the memory limit itself; on `NoMemory` the
+    // slow path retries after an emergency collection.
+    if n != 0 && (i & (1 << 15)) == 0 {
         let a = ((i >> 7) & 0xff) as usize;
         if a + n < 256 {
             if let Value::Table(h) = regs[a] {
@@ -1973,7 +1977,7 @@ fn op_return1(
         return bail(vm, pc, FastExit::SlowOp(i));
     };
     if frame.status & cist::FRESH != 0 || !s.ctx.cont_empty {
-        return bail(vm, pc, FastExit::SlowOp(i));
+        return return_fresh_or_bail(regs, pc, i, vm);
     }
     let func = frame.func;
     let nres = frame.nresults;
@@ -2003,6 +2007,42 @@ fn op_return1(
     finish_return_switch(vm)
 }
 
+/// `OP_RETURN0`/`OP_RETURN1` of a frame that
+/// [`State::call`](super::State::call) started, or with pending
+/// continuations. A fresh frame with at most one wanted result returns here
+/// and ends the threaded VM with [`FastExit::FreshReturn`], so `execute`
+/// returns at once instead of redoing the return in the slow loop (#111): a
+/// Lua function called from Rust, like a `table.sort` comparator, returns
+/// this way on every call. Everything else goes to the slow loop. Out of
+/// line so the Lua-to-Lua return paths keep their 2.0.1 code.
+#[inline(never)]
+fn return_fresh_or_bail(regs: &[Value; 256], pc: usize, i: u32, vm: &mut FastVm<'_, '_, '_>) {
+    let s = &mut *vm.s;
+    let Some(&frame) = s.frames.get(s.ci) else {
+        return bail(vm, pc, FastExit::SlowOp(i));
+    };
+    if !s.ctx.cont_empty || frame.status & cist::FRESH == 0 || frame.nresults > 1 {
+        return bail(vm, pc, FastExit::SlowOp(i));
+    }
+    let func = frame.func;
+    let nres = frame.nresults;
+    s.frames.truncate(s.ci);
+    // `OP_RETURN1` returns its register A, `OP_RETURN0` nothing; the caller
+    // wants all results (-1), none, or one (padded with nil).
+    let value = ((i & 0x7f) as u8 == op::Return1).then(|| regs[((i >> 7) & 0xff) as usize]);
+    match (value, nres) {
+        (None, ..=0) | (Some(_), 0) => *s.top = func,
+        (value, _) => {
+            if let Some(dst) = vm.below.get_mut(func) {
+                *dst = value.unwrap_or(Value::Nil);
+            }
+            *s.top = func + 1;
+        }
+    }
+    s.f.ci = s.ci;
+    s.exit = FastExit::FreshReturn;
+}
+
 fn op_return0(
     regs: &mut [Value; 256],
     _code: &[u32],
@@ -2015,7 +2055,7 @@ fn op_return0(
         return bail(vm, pc, FastExit::SlowOp(i));
     };
     if frame.status & cist::FRESH != 0 || !s.ctx.cont_empty {
-        return bail(vm, pc, FastExit::SlowOp(i));
+        return return_fresh_or_bail(regs, pc, i, vm);
     }
     let func = frame.func;
     let nres = frame.nresults;

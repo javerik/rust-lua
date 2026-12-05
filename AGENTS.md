@@ -124,6 +124,14 @@ update those lists when closing one.
   Branches are `<issue>-<slug>`.
 - Each delivered issue adds an entry to `CHANGELOG.md` (Keep a Changelog, `[Unreleased]`) and
   updates `README.md` status and the relevant `docs/*.md`.
+- After a performance change is committed and pushed, update the benchmark chart in `README.md`
+  (`docs/benchmarks.svg`) and the numbers next to it. Measure on one machine, back to back:
+  `cargo xtask bench --json target/bench/current.json` on the branch, and the same in a worktree of
+  the latest release tag (`git worktree add <dir> vX.Y.Z`, then run with
+  `XTASK_CACHE_DIR=<repo>/.cache` so the test-suite archive is reused). Then draw the chart with
+  `cargo xtask bench-chart --previous <dir>/target/bench/results.json --current
+  target/bench/current.json`, and commit the SVG as `docs(readme): update benchmark chart (#<iid>)`.
+  Never edit the SVG by hand.
 - Issues are tracked on GitLab (`git.javerik.dev/opensource/rust-lua`, milestone #1). The `gw-*`
   commands / `gitlab-workflow` skill (`.claude/skills/gitlab-workflow/`, registered in both
   `.claude/commands/` and `.opencode/commands/`) drive the issue workflow and need `GITLAB_URL`
