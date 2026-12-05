@@ -190,6 +190,7 @@ impl<'a> Compiler<'a> {
             | ExpKind::KFlt(_)
             | ExpKind::KInt(_)
             | ExpKind::KStr(_)
+            | ExpKind::KStrOwned(_)
             | ExpKind::True => e.k = ExpKind::False, // false == not "x" == not 0.5 == not 1 == not true
             ExpKind::Jmp(_) => self.negatecondition(e),
             ExpKind::Reloc(_) | ExpKind::NonReloc(_) => {
@@ -381,6 +382,7 @@ impl<'a> Compiler<'a> {
                 | ExpKind::KFlt(_)
                 | ExpKind::KInt(_)
                 | ExpKind::KStr(_)
+                | ExpKind::KStrOwned(_)
                 | ExpKind::NonReloc(_)
                 | ExpKind::Reloc(_)
         ));

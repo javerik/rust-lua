@@ -63,7 +63,7 @@ impl<'a> Compiler<'a> {
 
     /// Registers the to-be-closed local at variable `level`, if any
     /// (`checktoclose`). `reglevel` skips globals and compile-time constants.
-    fn checktoclose(&mut self, level: Option<u32>) {
+    pub(super) fn checktoclose(&mut self, level: Option<u32>) {
         if let Some(level) = level {
             self.marktobeclosed();
             self.code_abc(OpCode::Tbc, self.reglevel(level), 0, 0);
@@ -162,7 +162,7 @@ impl<'a> Compiler<'a> {
 
     /// Checks the current environment entry before a global is initialized
     /// (`checkglobal`), independently of its pending store target.
-    fn checkglobal(&mut self, name: &'a [u8], line: u32) -> CResult {
+    pub(super) fn checkglobal(&mut self, name: &'a [u8], line: u32) -> CResult {
         let mut var = ExpDesc::new(ExpKind::Void);
         self.buildglobal(name, &mut var)?;
         let k = match var.k {

@@ -12,6 +12,31 @@ use crate::compile::opcodes::TagMethod;
 use crate::number::{num_le, num_lt, push_number};
 use crate::value::{LuaString, Value};
 
+/// Formats `n` into the end of `buf` in base 10 without allocating.
+#[inline]
+fn fmt_int_to_buf(n: i64, buf: &mut [u8; 24]) -> &[u8] {
+    let neg = n < 0;
+    let mut u = if neg {
+        n.wrapping_neg() as u64
+    } else {
+        n as u64
+    };
+    let mut i = buf.len();
+    loop {
+        i -= 1;
+        buf[i] = b'0' + (u % 10) as u8;
+        u /= 10;
+        if u == 0 {
+            break;
+        }
+    }
+    if neg {
+        i -= 1;
+        buf[i] = b'-';
+    }
+    &buf[i..]
+}
+
 impl State {
     /// The order of two strings (`l_strcmp`). With the C locale `strcoll`
     /// compares bytes, and the reference's handling of embedded zeros gives
@@ -107,11 +132,100 @@ impl State {
         }
     }
 
+    /// Fast path for 2-operand `str/int .. str/int` concatenation without
+    /// heap `Vec` allocation or interning intermediate number strings.
+    /// Kept out of `concat`'s frame in debug builds so deep `__concat`
+    /// metamethod nesting stays within the 2 MiB stack limit.
+    #[cfg_attr(debug_assertions, inline(never))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    fn concat_two_fast(&mut self) -> Result<bool, LuaError> {
+        let top = self.thread.top;
+        let v1 = self.thread.stack[top - 2];
+        let v2 = self.thread.stack[top - 1];
+        match (v1, v2) {
+            (Value::String(s1), Value::Integer(n2)) => {
+                let mut num_buf = [0u8; 24];
+                let b2 = fmt_int_to_buf(n2, &mut num_buf);
+                let l1 = self.heap.get(s1)?.len();
+                let total_len = l1 + b2.len();
+                if total_len <= 64 {
+                    self.check_memory(core::mem::size_of::<LuaString>() + total_len)?;
+                    let mut out = [0u8; 64];
+                    out[..l1].copy_from_slice(self.heap.get(s1)?.as_bytes());
+                    out[l1..total_len].copy_from_slice(b2);
+                    let res = self.heap.new_string(&out[..total_len]);
+                    self.thread.stack[top - 2] = Value::String(res);
+                    self.thread.top = top - 1;
+                    return Ok(true);
+                }
+            }
+            (Value::Integer(n1), Value::String(s2)) => {
+                let mut num_buf = [0u8; 24];
+                let b1 = fmt_int_to_buf(n1, &mut num_buf);
+                let l2 = self.heap.get(s2)?.len();
+                let total_len = b1.len() + l2;
+                if total_len <= 64 {
+                    self.check_memory(core::mem::size_of::<LuaString>() + total_len)?;
+                    let mut out = [0u8; 64];
+                    out[..b1.len()].copy_from_slice(b1);
+                    out[b1.len()..total_len].copy_from_slice(self.heap.get(s2)?.as_bytes());
+                    let res = self.heap.new_string(&out[..total_len]);
+                    self.thread.stack[top - 2] = Value::String(res);
+                    self.thread.top = top - 1;
+                    return Ok(true);
+                }
+            }
+            (Value::String(s1), Value::String(s2)) => {
+                let l1 = self.heap.get(s1)?.len();
+                let l2 = self.heap.get(s2)?.len();
+                if l2 == 0 {
+                    self.thread.top = top - 1;
+                    return Ok(true);
+                }
+                if l1 == 0 {
+                    self.thread.stack[top - 2] = v2;
+                    self.thread.top = top - 1;
+                    return Ok(true);
+                }
+                let total_len = match l1.checked_add(l2) {
+                    Some(n) => n,
+                    None => return Err(self.memory_error()),
+                };
+                if total_len <= 64 {
+                    self.check_memory(core::mem::size_of::<LuaString>() + total_len)?;
+                    let mut out = [0u8; 64];
+                    out[..l1].copy_from_slice(self.heap.get(s1)?.as_bytes());
+                    out[l1..total_len].copy_from_slice(self.heap.get(s2)?.as_bytes());
+                    let res = self.heap.new_string(&out[..total_len]);
+                    self.thread.stack[top - 2] = Value::String(res);
+                    self.thread.top = top - 1;
+                    return Ok(true);
+                }
+                self.check_memory(core::mem::size_of::<LuaString>().saturating_add(total_len))?;
+                let mut buf = Vec::new();
+                if buf.try_reserve_exact(total_len).is_err() {
+                    return Err(self.memory_error());
+                }
+                buf.extend_from_slice(self.heap.get(s1)?.as_bytes());
+                buf.extend_from_slice(self.heap.get(s2)?.as_bytes());
+                let res = self.heap.new_string_owned(buf);
+                self.thread.stack[top - 2] = Value::String(res);
+                self.thread.top = top - 1;
+                return Ok(true);
+            }
+            _ => {}
+        }
+        Ok(false)
+    }
+
     /// Concatenates the `total` values below the top into one, which
     /// replaces them (`luaV_concat`). Numbers are converted to strings;
     /// other values need `__concat`. Like the reference, it works from the
     /// right, joining as many strings at once as it can.
     pub(crate) fn concat(&mut self, mut total: usize) -> Result<(), LuaError> {
+        if total == 2 && self.concat_two_fast()? {
+            return Ok(());
+        }
         while total > 1 {
             let top = self.thread.top;
             let mut n = 2; // values handled in this pass
@@ -159,7 +273,7 @@ impl State {
                         buf.extend_from_slice(self.heap.get(s)?.as_bytes());
                     }
                 }
-                let s = self.heap.new_string(&buf);
+                let s = self.heap.new_string_owned(buf);
                 self.thread.stack[top - n] = Value::String(s);
             }
             total -= n - 1;

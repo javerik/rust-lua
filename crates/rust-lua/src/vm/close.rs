@@ -133,7 +133,7 @@ impl State {
             let frame = *self.ci();
             let name = if let Value::LuaFunction(f) = self.thread.stack[frame.func] {
                 let data = self.heap.get(f)?.data.clone();
-                local_name(&data.proto, level - frame.func, frame.savedpc - 1)
+                local_name(&data.proto, level - frame.func, frame.savedpc as usize - 1)
                     .unwrap_or(b"?")
                     .to_vec()
             } else {

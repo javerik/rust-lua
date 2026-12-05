@@ -254,8 +254,15 @@ impl State {
             };
         }
         let ci = self.thread.frames.len() - 1;
-        self.thread.frames[ci].k = k;
-        self.thread.frames[ci].nres = nresults as u32;
+        let th = &mut *self.thread;
+        if k.is_some() {
+            let mut cont = th.get_cont(ci);
+            cont.k = k;
+            th.set_cont(ci, cont);
+        } else if !th.continuations.is_empty() {
+            th.clear_cont_from(ci);
+        }
+        th.frames[ci].nres = nresults as u32;
         LuaError {
             status: Status::Yield,
         }
@@ -380,7 +387,9 @@ impl State {
         match k {
             Some(k) if self.thread.nny == 0 => {
                 let ci = self.thread.frames.len() - 1;
-                self.thread.frames[ci].k = Some(k);
+                let mut cont = self.thread.get_cont(ci);
+                cont.k = Some(k);
+                self.thread.set_cont(ci, cont);
                 self.call(func, nresults)?;
             }
             _ => self.call_noyield(func, nresults)?,
@@ -411,11 +420,16 @@ impl State {
             Some(k) if self.thread.nny == 0 => {
                 // Record what an error recovery after a yield needs.
                 let ci = self.thread.frames.len() - 1;
-                let frame = &mut self.thread.frames[ci];
-                frame.k = Some(k);
-                frame.funcidx = func as u32;
-                frame.old_errfunc = self.thread.errfunc as u32;
-                frame.status |= cist::YPCALL;
+                let old_errfunc = self.thread.errfunc as u32;
+                self.thread.set_cont(
+                    ci,
+                    crate::value::FrameCont {
+                        k: Some(k),
+                        funcidx: func as u32,
+                        old_errfunc,
+                    },
+                );
+                self.thread.frames[ci].status |= cist::YPCALL;
                 // Yieldable pcall recovery must use finishpcallk even
                 // when the body fails before its first yield: __close
                 // itself may be the first operation to yield.
@@ -426,12 +440,13 @@ impl State {
                     match result {
                         Ok(()) => {
                             self.thread.frames[ci].status &= !cist::YPCALL;
-                            self.thread.errfunc = self.thread.frames[ci].old_errfunc as usize;
+                            self.thread.errfunc = self.thread.get_cont(ci).old_errfunc as usize;
                             break Ok(());
                         }
                         Err(e) if e.passes_protected() => return Err(e),
                         Err(e) => {
                             self.thread.frames.truncate(ci + 1);
+                            self.thread.clear_cont_from(ci + 1);
                             self.thread.n_ccalls = ccalls;
                             self.thread.nny = 0;
                             self.thread.frames[ci].set_recst(Some(e.status));
@@ -484,6 +499,7 @@ impl State {
                     // Go down to the recovery frame, keeping the error
                     // object on the stack.
                     self.thread.frames.truncate(ci + 1);
+                    self.thread.clear_cont_from(ci + 1);
                     self.thread.frames[ci].set_recst(Some(e.status));
                     self.thread.n_ccalls = ccalls;
                     self.thread.nny = nny;
@@ -502,7 +518,7 @@ impl State {
     /// it.
     fn resume_top(&mut self, base: usize, n: usize) -> Result<(), LuaError> {
         let ci = self.thread.frames.len() - 1;
-        let n = match self.thread.frames[ci].k {
+        let n = match self.thread.get_cont(ci).k {
             Some(k) => (k.func)(self, KStatus::Yield, k.ctx)?,
             None => n,
         };
@@ -543,7 +559,7 @@ impl State {
         let n = if frame.status & cist::CLSRET != 0 {
             frame.nres as usize // redo the return (#38)
         } else {
-            let Some(k) = frame.k else {
+            let Some(k) = self.thread.get_cont(ci).k else {
                 // `yield_k` refuses to yield without a continuation.
                 debug_assert!(false, "interrupted Rust function without a continuation");
                 return Err(LuaError::stale());
@@ -567,6 +583,7 @@ impl State {
     /// the continuation.
     pub(crate) fn finish_pcall_k(&mut self, ci: usize) -> Result<KStatus, LuaError> {
         let frame = self.thread.frames[ci];
+        let cont = self.thread.get_cont(ci);
         let status = match frame.recst() {
             None => KStatus::Yield,
             Some(status) => {
@@ -574,7 +591,7 @@ impl State {
                 let e = self.error_with_status(status, value);
                 // Close to-be-closed variables with the rooted error
                 // object (`luaF_close`); this may yield or fail again.
-                let func = self.close(frame.funcidx as usize, Some(status))?;
+                let func = self.close(cont.funcidx as usize, Some(status))?;
                 self.set_error_obj(func, &e);
                 self.thread.shrink_stack(self.max_lua_stack);
                 self.heap.sync_running_thread(&self.thread);
@@ -583,7 +600,7 @@ impl State {
             }
         };
         self.thread.frames[ci].status &= !cist::YPCALL;
-        self.thread.errfunc = frame.old_errfunc as usize;
+        self.thread.errfunc = cont.old_errfunc as usize;
         Ok(status)
     }
 
@@ -595,15 +612,18 @@ impl State {
         let Value::LuaFunction(cl) = self.thread.stack[frame.func] else {
             unreachable!("finish_op on a frame without a Lua function")
         };
-        let data = self.heap.get(cl)?.data.clone();
-        let code = &data.proto.code;
+        let savedpc = frame.savedpc as usize;
+        let (inst, prev) = {
+            let code = &self.heap.get(cl)?.data.proto.code;
+            let inst = code[savedpc - 1];
+            let prev = if savedpc >= 2 { code[savedpc - 2] } else { 0 };
+            (inst, prev)
+        };
         let base = frame.func + 1;
-        let inst = code[frame.savedpc - 1]; // the interrupted instruction
-        let th = &mut self.thread;
+        let th = &mut *self.thread;
         match get_opcode(inst) {
             OpCode::MmBin | OpCode::MmBinI | OpCode::MmBinK => {
                 // The result goes to the arithmetic instruction's target.
-                let prev = code[frame.savedpc - 2];
                 th.top -= 1;
                 th.stack[base + arg_a(prev) as usize] = th.stack[th.top];
             }

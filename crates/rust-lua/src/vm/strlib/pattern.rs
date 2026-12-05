@@ -524,26 +524,146 @@ impl<'a> MatchState<'a> {
     }
 }
 
+/// Bitmask lookup tables for [`match_class`], precomputed at compile time
+/// for the C locale.
+const CHAR_CLASS: [u16; 256] = {
+    let mut t = [0u16; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let c = i as u8;
+        let mut m = 0u16;
+        if c.is_ascii_alphabetic() {
+            m |= 1 << 0; // a
+        }
+        if c.is_ascii_control() {
+            m |= 1 << 1; // c
+        }
+        if c.is_ascii_digit() {
+            m |= 1 << 2; // d
+        }
+        if c.is_ascii_graphic() {
+            m |= 1 << 3; // g
+        }
+        if c.is_ascii_lowercase() {
+            m |= 1 << 4; // l
+        }
+        if c.is_ascii_punctuation() {
+            m |= 1 << 5; // p
+        }
+        if c.is_ascii_whitespace() || c == 0x0b {
+            m |= 1 << 6; // s
+        }
+        if c.is_ascii_uppercase() {
+            m |= 1 << 7; // u
+        }
+        if c.is_ascii_alphanumeric() {
+            m |= 1 << 8; // w
+        }
+        if c.is_ascii_hexdigit() {
+            m |= 1 << 9; // x
+        }
+        if c == 0 {
+            m |= 1 << 10; // z
+        }
+        t[i] = m;
+        i += 1;
+    }
+    t
+};
+
+const CLASS_BIT: [u16; 256] = {
+    let mut t = [0u16; 256];
+    t[b'a' as usize] = 1 << 0;
+    t[b'A' as usize] = 1 << 0;
+    t[b'c' as usize] = 1 << 1;
+    t[b'C' as usize] = 1 << 1;
+    t[b'd' as usize] = 1 << 2;
+    t[b'D' as usize] = 1 << 2;
+    t[b'g' as usize] = 1 << 3;
+    t[b'G' as usize] = 1 << 3;
+    t[b'l' as usize] = 1 << 4;
+    t[b'L' as usize] = 1 << 4;
+    t[b'p' as usize] = 1 << 5;
+    t[b'P' as usize] = 1 << 5;
+    t[b's' as usize] = 1 << 6;
+    t[b'S' as usize] = 1 << 6;
+    t[b'u' as usize] = 1 << 7;
+    t[b'U' as usize] = 1 << 7;
+    t[b'w' as usize] = 1 << 8;
+    t[b'W' as usize] = 1 << 8;
+    t[b'x' as usize] = 1 << 9;
+    t[b'X' as usize] = 1 << 9;
+    t[b'z' as usize] = 1 << 10;
+    t[b'Z' as usize] = 1 << 10;
+    t
+};
+
 /// Whether byte `c` is in the class `%<cl>` (`match_class`), in the C
 /// locale; a letter that names no class, or any other byte, matches
 /// itself.
+#[inline(always)]
 fn match_class(c: u8, cl: u8) -> bool {
-    let res = match cl.to_ascii_lowercase() {
-        b'a' => c.is_ascii_alphabetic(),
-        b'c' => c.is_ascii_control(),
-        b'd' => c.is_ascii_digit(),
-        b'g' => c.is_ascii_graphic(),
-        b'l' => c.is_ascii_lowercase(),
-        b'p' => c.is_ascii_punctuation(),
-        // C's `isspace` includes the vertical tab, Rust's does not.
-        b's' => c.is_ascii_whitespace() || c == 0x0b,
-        b'u' => c.is_ascii_uppercase(),
-        b'w' => c.is_ascii_alphanumeric(),
-        b'x' => c.is_ascii_hexdigit(),
-        b'z' => c == 0, // deprecated option
-        _ => return cl == c,
-    };
-    if cl.is_ascii_lowercase() { res } else { !res }
+    let bit = CLASS_BIT[cl as usize];
+    if bit == 0 {
+        return cl == c;
+    }
+    let matched = (CHAR_CLASS[c as usize] & bit) != 0;
+    // Lowercase ASCII letters have bit 0x20 set; uppercase have it clear.
+    if cl & 0x20 != 0 { matched } else { !matched }
+}
+
+/// Fast necessary condition on the first subject byte of a pattern match,
+/// used to skip non-matching bytes without entering [`MatchState::do_match`].
+#[derive(Clone, Copy)]
+enum StartFilter {
+    None,
+    Byte(u8),
+    Class(u8),
+}
+
+impl StartFilter {
+    fn from_pattern(pat: &[u8], max_depth: u32) -> Self {
+        let mut p = 0;
+        if pat.first() == Some(&b'(') && pat.get(1) != Some(&b')') {
+            if max_depth < 2 {
+                return StartFilter::None;
+            }
+            p = 1;
+        }
+        let Some(&c) = pat.get(p) else {
+            return StartFilter::None;
+        };
+        if !SPECIALS.contains(&c) {
+            if matches!(pat.get(p + 1), Some(b'*' | b'?' | b'-')) {
+                return StartFilter::None;
+            }
+            return StartFilter::Byte(c);
+        }
+        if c == L_ESC {
+            let Some(&cl) = pat.get(p + 1) else {
+                return StartFilter::None;
+            };
+            if CLASS_BIT[cl as usize] != 0 && !matches!(pat.get(p + 2), Some(b'*' | b'?' | b'-')) {
+                return StartFilter::Class(cl);
+            }
+        }
+        StartFilter::None
+    }
+
+    /// Finds the next index `>= from` in `src` that can satisfy the filter,
+    /// or `None` if no remaining byte in `src` can match.
+    #[inline]
+    fn find_next(self, src: &[u8], from: usize) -> Option<usize> {
+        let slice = src.get(from..)?;
+        match self {
+            StartFilter::None => Some(from),
+            StartFilter::Byte(b) => slice.iter().position(|&c| c == b).map(|o| from + o),
+            StartFilter::Class(cl) => slice
+                .iter()
+                .position(|&c| match_class(c, cl))
+                .map(|o| from + o),
+        }
+    }
 }
 
 /// Whether the pattern has no special characters (`nospecials`).
@@ -557,12 +677,22 @@ fn lmemfind(haystack: &[u8], needle: &[u8]) -> Option<usize> {
     if needle.is_empty() {
         return Some(0); // empty strings are everywhere
     }
-    if needle.len() > haystack.len() {
+    let nlen = needle.len();
+    if nlen > haystack.len() {
         return None;
     }
     let (first, rest) = (needle[0], &needle[1..]);
-    let last_start = haystack.len() - needle.len();
-    (0..=last_start).find(|&i| haystack[i] == first && haystack[i + 1..i + needle.len()] == *rest)
+    let limit = haystack.len() - nlen + 1;
+    let mut pos = 0;
+    while pos < limit {
+        let off = haystack[pos..limit].iter().position(|&b| b == first)?;
+        let i = pos + off;
+        if haystack[i + 1..i + nlen] == *rest {
+            return Some(i);
+        }
+        pos = i + 1;
+    }
+    None
 }
 
 // ---------------------------------------------------------------------------
@@ -600,6 +730,7 @@ fn push_captures(
 
 /// The value of one capture (`push_onecapture`): a string, or the position
 /// as an integer.
+#[inline]
 fn capture_value(
     state: &mut State,
     subject: Gc<LuaString>,
@@ -608,8 +739,15 @@ fn capture_value(
     Ok(match cap {
         Captured::Pos(pos) => Value::Integer(*pos),
         Captured::Str(range) => {
-            let bytes = state.heap.get(subject)?.as_bytes()[range.clone()].to_vec();
-            state.string_value(&bytes)
+            let len = range.len();
+            if len <= crate::value::MAX_SHORT_LEN {
+                let mut buf = [0u8; crate::value::MAX_SHORT_LEN];
+                buf[..len].copy_from_slice(&state.heap.get(subject)?.as_bytes()[range.clone()]);
+                state.string_value(&buf[..len])
+            } else {
+                let bytes = state.heap.get(subject)?.as_bytes()[range.clone()].to_vec();
+                state.string_value_owned(bytes)
+            }
         }
     })
 }
@@ -682,9 +820,20 @@ fn find_pattern(
 ) -> Result<Found, PatternError> {
     let anchor = pat.first() == Some(&b'^');
     let pat = if anchor { &pat[1..] } else { pat }; // skip anchor character
+    let filter = if anchor {
+        StartFilter::None
+    } else {
+        StartFilter::from_pattern(pat, max_depth)
+    };
     let mut ms = MatchState::new(subject, pat, max_depth);
     let mut s1 = init;
     loop {
+        if !matches!(filter, StartFilter::None) {
+            let Some(next) = filter.find_next(subject, s1) else {
+                return Ok(Found::Nothing);
+            };
+            s1 = next;
+        }
         ms.reprep(max_depth);
         if let Some(res) = ms.run(s1, 0)? {
             return Ok(if find {
@@ -756,17 +905,24 @@ fn gmatch_aux(state: &mut State) -> Result<usize, LuaError> {
         let pat = state.heap.get(p)?.as_bytes();
         let lastmatch = usize::try_from(lastmatch).ok();
         let max_depth = state.max_c_calls;
+        let filter = StartFilter::from_pattern(pat, max_depth);
         let mut ms = MatchState::new(subject, pat, max_depth);
         let mut found = Ok(None);
-        let start = usize::try_from(src).unwrap_or(usize::MAX);
-        for src in start..=subject.len() {
+        let mut pos = usize::try_from(src).unwrap_or(usize::MAX);
+        while pos <= subject.len() {
+            if !matches!(filter, StartFilter::None) {
+                let Some(next) = filter.find_next(subject, pos) else {
+                    break;
+                };
+                pos = next;
+            }
             ms.reprep(max_depth);
-            match ms.run(src, 0) {
+            match ms.run(pos, 0) {
                 Ok(Some(e)) if Some(e) != lastmatch => {
-                    found = ms.captures(Some(src..e)).map(|caps| Some((e, caps)));
+                    found = ms.captures(Some(pos..e)).map(|caps| Some((e, caps)));
                     break;
                 }
-                Ok(_) => {}
+                Ok(_) => pos += 1,
                 Err(e) => {
                     found = Err(e);
                     break;
@@ -952,6 +1108,168 @@ fn call_repl(
     Ok(v)
 }
 
+/// Fast path for `string.gsub` with a text replacement (never calls Lua, so
+/// the entire subject can be processed in a single pass with one
+/// [`MatchState`] and bulk-copied non-matching spans).
+fn gsub_text(
+    state: &mut State,
+    s: Gc<LuaString>,
+    p: Gc<LuaString>,
+    news: &[u8],
+    anchor: bool,
+    max_s: i64,
+) -> Result<usize, LuaError> {
+    let mem_limit = state.heap.memory_limit();
+    let max_depth = state.max_c_calls;
+    let has_esc = news.contains(&L_ESC);
+    let mut buf = Vec::new();
+    let mut n = 0i64;
+    let res: Result<(bool, usize), Result<PatternError, LuaError>> = (|| {
+        let subject = state
+            .heap
+            .get(s)
+            .map_err(|e| Err(LuaError::from(e)))?
+            .as_bytes();
+        let pat = state
+            .heap
+            .get(p)
+            .map_err(|e| Err(LuaError::from(e)))?
+            .as_bytes();
+        let pat = if anchor { &pat[1..] } else { pat };
+        let filter = if anchor {
+            StartFilter::None
+        } else {
+            StartFilter::from_pattern(pat, max_depth)
+        };
+        let mut ms = MatchState::new(subject, pat, max_depth);
+        let mut src = 0usize;
+        let mut lastmatch = None;
+        let mut changed = false;
+        while n < max_s {
+            if !matches!(filter, StartFilter::None) {
+                let Some(next) = filter.find_next(subject, src) else {
+                    if changed {
+                        buf.extend_from_slice(&subject[src..]);
+                    }
+                    src = subject.len();
+                    break;
+                };
+                if next > src {
+                    if changed {
+                        buf.extend_from_slice(&subject[src..next]);
+                    }
+                    src = next;
+                }
+            }
+            ms.reprep(max_depth);
+            match ms.run(src, 0).map_err(Ok)? {
+                Some(e) if Some(e) != lastmatch => {
+                    if !changed {
+                        buf.reserve(subject.len());
+                        buf.extend_from_slice(&subject[..src]);
+                        changed = true;
+                    }
+                    n += 1;
+                    if has_esc {
+                        add_s(&ms, &mut buf, news, src..e).map_err(Ok)?;
+                    } else {
+                        buf.extend_from_slice(news);
+                    }
+                    src = e;
+                    lastmatch = Some(e);
+                    if let Some(limit) = mem_limit {
+                        let needed = core::mem::size_of::<LuaString>().saturating_add(buf.len());
+                        if state.used_memory().saturating_add(needed) > limit {
+                            // Signal caller to check memory cleanly outside the heap borrow.
+                            return Ok((changed, src));
+                        }
+                    }
+                }
+                _ if src < subject.len() => {
+                    if changed {
+                        buf.push(subject[src]);
+                    }
+                    src += 1;
+                }
+                _ => break,
+            }
+            if anchor {
+                break;
+            }
+        }
+        Ok((changed, src))
+    })();
+    let (changed, src) = match res {
+        Ok(pair) => pair,
+        Err(Ok(pe)) => return Err(pe.raise(state)),
+        Err(Err(le)) => return Err(le),
+    };
+    // If we paused early because of a tight memory limit, finish via the
+    // general memory-checking loop from `src`.
+    if mem_limit.is_some() && !anchor && n < max_s && src < state.heap.get(s)?.len() {
+        let mut src = src;
+        let mut lastmatch = Some(src);
+        let repl = Repl::Text(news.to_vec());
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(buf.len()))?;
+        while n < max_s {
+            let step = gsub_step(state, s, p, anchor, src, lastmatch, &repl, &mut buf)?;
+            match step.map_err(|e| e.raise(state))? {
+                Step::Match(e, _) => {
+                    n += 1;
+                    src = e;
+                    lastmatch = Some(e);
+                    state.check_memory(
+                        core::mem::size_of::<LuaString>().saturating_add(buf.len()),
+                    )?;
+                }
+                Step::Skip => {
+                    buf.push(state.heap.get(s)?.as_bytes()[src]);
+                    src += 1;
+                }
+                Step::End => break,
+            }
+        }
+        let tail_len = state.heap.get(s)?.len() - src;
+        state.check_memory(
+            core::mem::size_of::<LuaString>()
+                .saturating_add(buf.len())
+                .saturating_add(tail_len),
+        )?;
+        buf.extend_from_slice(&state.heap.get(s)?.as_bytes()[src..]);
+        let result = state.string_value_owned(buf);
+        state.push(result)?;
+        state.push(Value::Integer(n))?;
+        return Ok(2);
+    }
+    let result = if changed {
+        let tail_len = state.heap.get(s)?.len() - src;
+        state.check_memory(
+            core::mem::size_of::<LuaString>()
+                .saturating_add(buf.len())
+                .saturating_add(tail_len),
+        )?;
+        buf.extend_from_slice(&state.heap.get(s)?.as_bytes()[src..]);
+        state.string_value_owned(buf)
+    } else {
+        Value::String(s)
+    };
+    state.push(result)?;
+    state.push(Value::Integer(n))?;
+    Ok(2)
+}
+
+#[cfg_attr(debug_assertions, inline(never))]
+fn gsub_text_arg(
+    state: &mut State,
+    s: Gc<LuaString>,
+    p: Gc<LuaString>,
+    anchor: bool,
+    max_s: i64,
+) -> Result<usize, LuaError> {
+    let news = state.check_string(3)?;
+    gsub_text(state, s, p, &news, anchor, max_s)
+}
+
 /// `string.gsub(s, pattern, repl [, n])` (`str_gsub`): `s` with the first
 /// `n` matches (all by default) replaced, and the number of matches.
 /// A function replacement is called through [`State::call_noyield`], so,
@@ -963,15 +1281,15 @@ pub(super) fn gsub(state: &mut State) -> Result<usize, LuaError> {
     let srcl = state.heap.get(s)?.len();
     // max replacements
     let max_s = state.opt_integer(4, srcl as i64 + 1)?;
+    let anchor = state.heap.get(p)?.as_bytes().first() == Some(&b'^');
     let repl = match tr {
         Value::String(_) | Value::Integer(_) | Value::Float(_) => {
-            Repl::Text(state.check_string(3)?)
+            return gsub_text_arg(state, s, p, anchor, max_s);
         }
         Value::Table(_) => Repl::Table(tr),
         Value::LuaFunction(_) | Value::RustFunction(_) => Repl::Function(tr),
         _ => return Err(state.type_error(3, "string/function/table")),
     };
-    let anchor = state.heap.get(p)?.as_bytes().first() == Some(&b'^');
     let mut buf = Vec::new();
     let mut src = 0;
     let mut lastmatch = None; // end of last match
@@ -1018,7 +1336,7 @@ pub(super) fn gsub(state: &mut State) -> Result<usize, LuaError> {
                 .saturating_add(tail_len),
         )?;
         buf.extend_from_slice(&state.heap.get(s)?.as_bytes()[src..]);
-        state.string_value(&buf)
+        state.string_value_owned(buf)
     } else {
         Value::String(s) // return original string
     };

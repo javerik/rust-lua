@@ -25,21 +25,44 @@
 
 use alloc::rc::Rc;
 use alloc::vec::Vec;
+#[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+use core::sync::atomic::Ordering;
 
 use super::debug::{as_number, to_integer_ns};
 use super::meta::int_operands;
+#[cfg(not(feature = "opcode-stats"))]
+use super::stack::EXTRA_STACK;
 use super::{LuaError, State, ValueRef};
+#[cfg(not(feature = "opcode-stats"))]
+use crate::atomics::AtomicBool;
 use crate::compile::opcodes::{
     MAXARG_VC, OpCode, TagMethod, arg_a, arg_ax, arg_b, arg_bx, arg_c, arg_k, arg_sb, arg_sbx,
     arg_sc, arg_sj, arg_vb, arg_vc, op,
 };
+#[cfg(not(feature = "opcode-stats"))]
+use crate::heap::Heap;
 use crate::heap::{Gc, StaleHandle};
 use crate::number::{
     ArithError, ArithOp, F2I, Number, float_arith, float_to_int, int_arith, shiftl,
     str_to_num_coerce,
 };
+#[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+use crate::number::{floor, fmod, idiv, imod};
 use crate::table::{Table, TableError};
+#[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+use crate::value::CallInfo;
 use crate::value::{ConstHash, LuaFunction, LuaProto, ProtoData, Upvalue, Value, cist};
+#[cfg(not(feature = "opcode-stats"))]
+use crate::value::{LuaString, RustFunction, Thread};
+
+/// Number of entries in the per-state direct-mapped prototype cache.
+pub(super) const PROTO_CACHE_SIZE: usize = 64;
+pub(super) const PROTO_CACHE_MASK: usize = PROTO_CACHE_SIZE - 1;
+
+/// Cached prototype metadata keyed by [`Gc<LuaProto>`] so all closures
+/// sharing a prototype (e.g. factory closures or composed chains) hit the
+/// same cache entry.
+pub(super) type CachedProto = (Gc<LuaProto>, Rc<ProtoData>);
 
 /// Whether `v` is false in a condition (`l_isfalse`).
 #[inline]
@@ -56,13 +79,6 @@ fn to_float_ns(v: Value) -> Option<f64> {
         _ => None,
     }
 }
-
-type CachedFunc = (
-    Gc<LuaFunction>,
-    Rc<ProtoData>,
-    Option<Gc<Upvalue>>,
-    Option<Gc<Upvalue>>,
-);
 
 /// Defines the fast paths of an arithmetic opcode and its constant form
 /// (`op_arith` and `op_arithK`): `$rr` for two registers, `$rk` for a register
@@ -150,7 +166,7 @@ impl State {
     /// The runtime error of an integer operation in frame `f`.
     #[cold]
     fn frame_arith_error(&mut self, f: &Frame, e: ArithError) -> LuaError {
-        self.thread.frames[f.ci].savedpc = f.pc;
+        self.thread.frames[f.ci].savedpc = f.pc as u32;
         self.arith_error(e)
     }
 
@@ -159,9 +175,10 @@ impl State {
     /// `Protect`).
     #[inline]
     fn save_state(&mut self, f: &Frame) {
-        let frame = &mut self.thread.frames[f.ci];
-        frame.savedpc = f.pc;
-        self.thread.top = frame.top;
+        let th = &mut *self.thread;
+        let frame = &mut th.frames[f.ci];
+        frame.savedpc = f.pc as u32;
+        th.top = frame.top;
     }
 
     /// A new closure of the prototype `p` in register slot `ra`, inside the
@@ -1203,9 +1220,9 @@ impl State {
             .and_then(|bytes| bytes.checked_add(core::mem::size_of::<Table>()))
             .ok_or_else(|| self.memory_error())?;
         self.check_memory(needed)?;
-        let t = self.heap.alloc(Table::with_capacity(c, b));
+        let t = self.heap.alloc_table(c, b);
         self.set_reg(f.base, arg_a(i), Value::Table(t));
-        self.thread.frames[f.ci].savedpc = f.pc;
+        self.thread.frames[f.ci].savedpc = f.pc as u32;
         self.thread.top = f.base + arg_a(i) as usize + 1;
         self.check_gc()?;
         f.pc += 1; // skip the extra argument
@@ -1227,7 +1244,7 @@ impl State {
             return Err(self.runerror("invalid OP_SETLIST (no table)"));
         };
         if n == 0 {
-            self.thread.frames[f.ci].savedpc = f.pc;
+            self.thread.frames[f.ci].savedpc = f.pc as u32;
             n = self.thread.top - ra - 1; // up to the top
         } else {
             self.save_state(f);
@@ -1273,7 +1290,7 @@ impl State {
     ) -> Result<(), LuaError> {
         let a = arg_a(i);
         let ra = f.base + a as usize;
-        self.thread.frames[f.ci].savedpc = f.pc;
+        self.thread.frames[f.ci].savedpc = f.pc as u32;
         match op {
             OpCode::Concat => {
                 let n = arg_b(i) as usize; // number of values
@@ -1384,7 +1401,7 @@ impl State {
         trap: &mut bool,
     ) -> Result<(), LuaError> {
         let ci = f.ci;
-        self.thread.frames[ci].savedpc = f.pc;
+        self.thread.frames[ci].savedpc = f.pc as u32;
         self.adjust_varargs(ci, data)?;
         // The frame has a new base after the adjustment.
         f.base = self.thread.frames[ci].func + 1;
@@ -1402,13 +1419,12 @@ impl State {
         &mut self,
         f: &mut Frame,
         ra: usize,
-        data: &ProtoData,
+        fsize: usize,
+        nfixparams: usize,
         i: u32,
     ) -> Result<usize, LuaError> {
-        let fsize = usize::from(data.proto.maxstacksize);
-        let nfixparams = usize::from(data.proto.numparams);
         self.check_stack(fsize)?;
-        let th = &mut self.thread;
+        let th = &mut *self.thread;
         let narg = th.top - ra - 1;
         let nresults = arg_c(i) as i32 - 1;
         th.push_frame(crate::value::CallInfo::lua(ra, ra + 1 + fsize, nresults, 0));
@@ -1427,7 +1443,7 @@ impl State {
     /// `OP_TAILCALL`. Returns `None` if the callee is a Lua function that
     /// now runs in the frame, else whether the finished frame was fresh.
     fn op_tailcall(&mut self, f: &Frame, i: u32) -> Result<Option<bool>, LuaError> {
-        self.thread.frames[f.ci].savedpc = f.pc;
+        self.thread.frames[f.ci].savedpc = f.pc as u32;
         let ra = f.base + arg_a(i) as usize;
         let mut b = arg_b(i) as usize; // number of arguments + 1
         let nparams1 = arg_c(i) as usize;
@@ -1478,8 +1494,9 @@ impl State {
             OpCode::Return1 if self.thread.hooks.mask == 0 => {
                 // `OP_RETURN1`: do the `poscall` here; its function has no
                 // hidden varargs and nothing to close.
-                let th = &mut self.thread;
+                let th = &mut *self.thread;
                 th.frames.truncate(f.ci);
+                th.clear_cont_from(f.ci);
                 if nres == 0 {
                     th.top = func;
                 } else {
@@ -1496,8 +1513,9 @@ impl State {
             OpCode::Return0 if self.thread.hooks.mask == 0 => {
                 // `OP_RETURN0`: do the `poscall` here; its function has no
                 // hidden varargs and nothing to close.
-                let th = &mut self.thread;
+                let th = &mut *self.thread;
                 th.frames.truncate(f.ci);
+                th.clear_cont_from(f.ci);
                 if nres <= 0 {
                     th.top = func;
                 } else {
@@ -1508,7 +1526,7 @@ impl State {
             }
             OpCode::Return => {
                 let (top, nextraargs) = (frame.top, frame.nextraargs);
-                self.thread.frames[f.ci].savedpc = f.pc;
+                self.thread.frames[f.ci].savedpc = f.pc as u32;
                 let nparams1 = arg_c(i) as usize;
                 let n = match arg_b(i) {
                     0 => self.thread.top - ra, // up to the top
@@ -1529,13 +1547,147 @@ impl State {
             }
             _ => {
                 // With hooks, through `poscall` (no hurry).
-                self.thread.frames[f.ci].savedpc = f.pc;
+                self.thread.frames[f.ci].savedpc = f.pc as u32;
                 let n = usize::from(op == OpCode::Return1);
                 self.thread.top = ra + n;
                 self.poscall(f.ci, n)?;
             }
         }
         Ok(fresh)
+    }
+
+    /// Runs one slice of [`exec_fast`] if the frame qualifies (unhooked,
+    /// non-trapped, matching upvalue epoch, 256-slot window available).
+    /// Kept out-of-line in debug builds so `FastCtx` and stack-growth
+    /// temporaries do not bloat `State::execute`'s recursive stack frame
+    /// (`vm/tests/depth.rs`).
+    #[cfg(not(feature = "opcode-stats"))]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn run_fast_step(&mut self, f: &mut Frame, trap: bool) -> Option<FastExit> {
+        if trap || self.thread.hooks.mask != 0 || self.heap.upval_epoch != f.uv_epoch {
+            return None;
+        }
+        if f.base + 256 > self.thread.stack.len()
+            && (self.thread_ref == self.main_thread || self.thread.stack.len() >= 64)
+            && self.heap.memory_limit().is_none()
+            && f.base + 256 <= self.max_lua_stack + EXTRA_STACK
+        {
+            let target = if f.base <= 8 {
+                264
+            } else {
+                (f.base + 512).max(self.thread.stack.len() + (self.thread.stack.len() >> 1))
+            };
+            let grow_to = target.min(self.max_lua_stack + EXTRA_STACK);
+            self.thread.stack.resize(grow_to, Value::Nil);
+            self.thread.refresh_extra_bytes();
+            self.heap.sync_running_thread(&self.thread);
+        }
+        if f.base + 256 > self.thread.stack.len() {
+            return None;
+        }
+        #[cfg(test)]
+        let no_gc_stress = !self.gc_stress && !self.gc_step_stress;
+        #[cfg(not(test))]
+        let no_gc_stress = true;
+        let th = &mut *self.thread;
+        let tbc_empty = th.tbc.is_empty();
+        let cont_empty = th.continuations.is_empty();
+        let fast_stack_limit = th.stack.len().saturating_sub(260);
+        let mut ctx = FastCtx {
+            open_upvals: &mut th.open_upvals,
+            thread_ref: self.thread_ref,
+            interrupt: &self.interrupt,
+            proto_cache: &self.proto_cache,
+            fast_stack_limit,
+            tm_index: (
+                self.tm_names[TagMethod::Index as usize],
+                self.tm_hashes[TagMethod::Index as usize],
+            ),
+            tbc_empty,
+            cont_empty,
+            no_gc_stress,
+            #[cfg(not(debug_assertions))]
+            exit: FastExit::ReloadFrame,
+        };
+        #[cfg(not(debug_assertions))]
+        {
+            super::threaded::exec_threaded(
+                &mut self.heap,
+                &mut th.stack,
+                &mut th.frames,
+                &mut th.top,
+                f,
+                &mut ctx,
+            );
+            Some(ctx.exit)
+        }
+        #[cfg(debug_assertions)]
+        Some(exec_fast(
+            &mut self.heap,
+            &mut th.stack,
+            &mut th.frames,
+            &mut th.top,
+            f,
+            &mut ctx,
+        ))
+    }
+
+    /// Loads the active Lua frame `ci` and ensures its prototype is in
+    /// `proto_cache`. Kept out-of-line in debug builds so `State::execute`'s
+    /// frame stays small under 2 MiB stack depth tests.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn load_frame(&mut self, ci: usize, cached_epoch: &mut u32) -> Result<Frame, LuaError> {
+        let (func_slot, savedpc) = {
+            let frame = &self.thread.frames[ci];
+            (frame.func, frame.savedpc as usize)
+        };
+        let Value::LuaFunction(cl) = self.thread.stack[func_slot] else {
+            unreachable!("execute on a frame without a Lua function")
+        };
+        if self.heap.upval_epoch != *cached_epoch {
+            *cached_epoch = self.heap.upval_epoch;
+        }
+        let (proto, uv0, uv1) = {
+            let func = self.heap.get(cl)?;
+            let (uv0, uv1) = func.upvals.first_two();
+            (func.proto, uv0, uv1)
+        };
+        let cache_idx = proto.index() as usize & PROTO_CACHE_MASK;
+        let cache_match =
+            matches!(&self.proto_cache[cache_idx], Some((cached_p, _)) if *cached_p == proto);
+        if !cache_match {
+            let func = self.heap.get(cl)?;
+            self.proto_cache[cache_idx] = Some((proto, func.data.clone()));
+        }
+        Ok(Frame {
+            ci,
+            base: func_slot + 1,
+            pc: savedpc,
+            cl,
+            proto,
+            uv0,
+            uv1,
+            uv_epoch: *cached_epoch,
+        })
+    }
+
+    /// Fetches `ProtoData` for `(cl, proto)` via `proto_cache`.
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn fetch_proto_data(
+        &mut self,
+        cl: Gc<LuaFunction>,
+        proto: Gc<LuaProto>,
+    ) -> Result<Rc<ProtoData>, LuaError> {
+        let cidx = proto.index() as usize & PROTO_CACHE_MASK;
+        if let Some((cp, d)) = &self.proto_cache[cidx] {
+            if *cp == proto {
+                return Ok(d.clone());
+            }
+        }
+        let rc = self.heap.get(cl)?.data.clone();
+        self.proto_cache[cidx] = Some((proto, rc.clone()));
+        Ok(rc)
     }
 
     /// Runs Lua functions, starting with frame `ci`, until a frame started
@@ -1547,64 +1699,110 @@ impl State {
     /// ([`LUAI_MAXCCALLS`](super::LUAI_MAXCCALLS)) nests `execute`, and the
     /// nesting must fit the stack of a thread.
     pub(crate) fn execute(&mut self, mut ci: usize) -> Result<(), LuaError> {
-        const CACHE_SIZE: usize = 4;
-        const CACHE_MASK: usize = CACHE_SIZE - 1;
-        const INIT_CACHE: Option<CachedFunc> = None;
-        let mut proto_cache: [Option<CachedFunc>; CACHE_SIZE] = [INIT_CACHE; CACHE_SIZE];
         let mut cached_epoch = self.heap.upval_epoch;
+        let mut slow_data: Option<(Gc<LuaProto>, Rc<ProtoData>)> = None;
         'frame: loop {
             // `startfunc` and `returning`.
-            let (func_slot, savedpc) = {
-                let frame = &self.thread.frames[ci];
-                (frame.func, frame.savedpc)
-            };
-            let Value::LuaFunction(cl) = self.thread.stack[func_slot] else {
-                unreachable!("execute on a frame without a Lua function")
-            };
-            let cache_idx = cl.index() as usize & CACHE_MASK;
-            if self.heap.upval_epoch != cached_epoch {
-                cached_epoch = self.heap.upval_epoch;
-                proto_cache = [INIT_CACHE; CACHE_SIZE];
-            }
-            let cache_match =
-                matches!(&proto_cache[cache_idx], Some((cached_cl, _, _, _)) if *cached_cl == cl);
-            if !cache_match {
-                let func = self.heap.get(cl)?;
-                let (uv0, uv1) = match &func.upvals {
-                    crate::value::Upvals::Inline0 => (None, None),
-                    crate::value::Upvals::Inline1([uv]) => (Some(*uv), None),
-                    crate::value::Upvals::Inline2([uv0, uv1]) => (Some(*uv0), Some(*uv1)),
-                    crate::value::Upvals::Heap(s) => (s.first().copied(), s.get(1).copied()),
-                };
-                proto_cache[cache_idx] = Some((cl, func.data.clone(), uv0, uv1));
-            }
-            let Some((_, init_data, uv0, uv1)) = &proto_cache[cache_idx] else {
-                unreachable!()
-            };
-            let mut data = init_data;
-            let mut code = &data.proto.code[..];
-            let mut k = &data.constants[..];
-            let mut kh = &data.const_hashes[..];
-            let mut f = Frame {
-                ci,
-                base: func_slot + 1,
-                pc: savedpc,
-                cl,
-                uv0: *uv0,
-                uv1: *uv1,
-                uv_epoch: cached_epoch,
-            };
+            let mut f = self.load_frame(ci, &mut cached_epoch)?;
             // Hooks or an interrupt (`trap`, `luaG_tracecall`).
             let mut trap = self.hook_trap();
             if self.thread.hooks.mask != 0 && !self.trace_call(ci)? {
                 trap = false; // until `OP_VARARGPREP` refreshes it
             }
             loop {
-                if trap {
-                    trap = self.trace_exec(ci, f.pc, code)?;
-                }
-                let i = code[f.pc];
-                f.pc += 1;
+                #[cfg(not(feature = "opcode-stats"))]
+                let slow_i = match self.run_fast_step(&mut f, trap) {
+                    Some(exit) => {
+                        ci = f.ci;
+                        match exit {
+                            FastExit::ReloadFrame => {
+                                self.thread.frames[ci].savedpc = f.pc as u32;
+                                continue 'frame;
+                            }
+                            FastExit::Trap => {
+                                trap = true;
+                                continue;
+                            }
+                            FastExit::Stale => return Err(LuaError::stale()),
+                            FastExit::RustCall(call_i, rh) => {
+                                let ra = f.base + arg_a(call_i) as usize;
+                                let b = arg_b(call_i) as usize;
+                                let nresults = arg_c(call_i) as i32 - 1;
+                                self.thread.frames[ci].savedpc = f.pc as u32;
+                                self.thread.top = ra + b;
+                                self.precall_rust_fast(rh, ra, nresults, 0)?;
+                                if self.heap.upval_epoch != cached_epoch {
+                                    continue 'frame;
+                                }
+                                trap = self.hook_trap();
+                                continue;
+                            }
+                            FastExit::TForRustCall(tf_i, rh) => {
+                                let ra = f.base + arg_a(tf_i) as usize;
+                                let nresults = arg_c(tf_i) as i32;
+                                self.thread.frames[ci].savedpc = f.pc as u32;
+                                self.thread.top = ra + 6;
+                                self.thread.n_ccalls += 1;
+                                if self.thread.n_ccalls >= self.max_c_calls {
+                                    self.check_stack(0)?;
+                                    self.check_cstack()?;
+                                }
+                                self.precall_rust_fast(rh, ra + 3, nresults, 0)?;
+                                self.thread.n_ccalls -= 1;
+                                if self.heap.upval_epoch != cached_epoch {
+                                    continue 'frame;
+                                }
+                                trap = self.hook_trap();
+                                continue;
+                            }
+                            #[cfg(not(debug_assertions))]
+                            FastExit::TailRustCall(tc_i) => {
+                                self.thread.frames[ci].savedpc = f.pc as u32;
+                                let ra = f.base + arg_a(tc_i) as usize;
+                                let b = arg_b(tc_i) as usize;
+                                self.thread.top = ra + b;
+                                let n = self.precall_rust(ra, -1, 0)?;
+                                let fresh = self.thread.frames[ci].status & cist::FRESH != 0;
+                                self.poscall(ci, n)?;
+                                if fresh {
+                                    return Ok(());
+                                }
+                                ci -= 1;
+                                continue 'frame;
+                            }
+                            FastExit::SlowOp(si) => Some(si),
+                            #[cfg(not(debug_assertions))]
+                            FastExit::WindowSwitch => {
+                                unreachable!("WindowSwitch is handled inside exec_threaded")
+                            }
+                        }
+                    }
+                    None => None,
+                };
+                #[cfg(feature = "opcode-stats")]
+                let slow_i: Option<u32> = None;
+
+                let data: &ProtoData = {
+                    if !matches!(&slow_data, Some((p, _)) if *p == f.proto) {
+                        let rc = self.fetch_proto_data(f.cl, f.proto)?;
+                        slow_data = Some((f.proto, rc));
+                    }
+                    slow_data.as_ref().unwrap().1.as_ref()
+                };
+                let code = &data.proto.code[..];
+                let k = &data.constants[..];
+                let kh = &data.const_hashes[..];
+                let i = match slow_i {
+                    Some(si) => si,
+                    None => {
+                        if trap {
+                            trap = self.trace_exec(ci, f.pc, code)?;
+                        }
+                        let fetched = code[f.pc];
+                        f.pc += 1;
+                        fetched
+                    }
+                };
                 let opcode = (i & 0x7f) as u8;
                 #[cfg(feature = "opcode-stats")]
                 self.opcode_stats.record(OpCode::ALL[opcode as usize]);
@@ -1750,14 +1948,13 @@ impl State {
                         f.pc += usize::from(self.op_shift_imm(f.base, i, OpCode::ShrI));
                         continue;
                     }
-                    op::MmBin | op::MmBinI | op::MmBinK => self.op_mmbin(
-                        &f,
-                        k,
-                        i,
-                        OpCode::ALL[opcode as usize],
-                        code[f.pc - 2],
-                        &mut trap,
-                    ),
+                    op::MmBin => self.op_mmbin(&f, k, i, OpCode::MmBin, code[f.pc - 2], &mut trap),
+                    op::MmBinI => {
+                        self.op_mmbin(&f, k, i, OpCode::MmBinI, code[f.pc - 2], &mut trap)
+                    }
+                    op::MmBinK => {
+                        self.op_mmbin(&f, k, i, OpCode::MmBinK, code[f.pc - 2], &mut trap)
+                    }
                     op::Not => {
                         let v = self.reg(f.base, arg_b(i));
                         self.set_reg(f.base, arg_a(i), Value::Boolean(is_false(v)));
@@ -1766,16 +1963,14 @@ impl State {
                     op::Unm => self.op_unary(&f, i, OpCode::Unm, &mut trap),
                     op::BNot => self.op_unary(&f, i, OpCode::BNot, &mut trap),
                     op::Len => self.op_unary(&f, i, OpCode::Len, &mut trap),
-                    op::Concat
-                    | op::Close
-                    | op::Tbc
-                    | op::Closure
-                    | op::Vararg
-                    | op::GetVarg
-                    | op::ErrNNil
-                    | op::TForCall => {
-                        self.op_misc(&f, data, i, OpCode::ALL[opcode as usize], &mut trap)
-                    }
+                    op::Concat => self.op_misc(&f, data, i, OpCode::Concat, &mut trap),
+                    op::Close => self.op_misc(&f, data, i, OpCode::Close, &mut trap),
+                    op::Tbc => self.op_misc(&f, data, i, OpCode::Tbc, &mut trap),
+                    op::Closure => self.op_misc(&f, data, i, OpCode::Closure, &mut trap),
+                    op::Vararg => self.op_misc(&f, data, i, OpCode::Vararg, &mut trap),
+                    op::GetVarg => self.op_misc(&f, data, i, OpCode::GetVarg, &mut trap),
+                    op::ErrNNil => self.op_misc(&f, data, i, OpCode::ErrNNil, &mut trap),
+                    op::TForCall => self.op_misc(&f, data, i, OpCode::TForCall, &mut trap),
                     op::Jmp => {
                         f.pc = f.pc.wrapping_add_signed(arg_sj(i) as isize);
                         // Lets an interrupt stop a tight loop (`dojump`).
@@ -1821,7 +2016,7 @@ impl State {
                         continue;
                     }
                     op::Call => {
-                        self.thread.frames[ci].savedpc = f.pc;
+                        self.thread.frames[ci].savedpc = f.pc as u32;
                         let ra = f.base + arg_a(i) as usize;
                         let b = arg_b(i) as usize;
                         if b != 0 {
@@ -1830,25 +2025,35 @@ impl State {
                         let target = self.thread.stack[ra];
                         if self.thread.hooks.mask == 0 {
                             if matches!(target, Value::LuaFunction(cl) if cl == f.cl) {
-                                ci = self.op_call_self(&mut f, ra, data, i)?;
+                                let fsize = usize::from(data.proto.maxstacksize);
+                                let nfixparams = usize::from(data.proto.numparams);
+                                ci = self.op_call_self(&mut f, ra, fsize, nfixparams, i)?;
                                 continue;
                             }
                             if let Value::LuaFunction(target_cl) = target {
                                 if self.heap.upval_epoch == cached_epoch {
-                                    let target_idx = target_cl.index() as usize & CACHE_MASK;
-                                    if let Some((cached_cl, target_data, uv0, uv1)) =
-                                        &proto_cache[target_idx]
-                                    {
-                                        if *cached_cl == target_cl {
-                                            ci = self.op_call_self(&mut f, ra, target_data, i)?;
-                                            f.cl = target_cl;
-                                            f.uv0 = *uv0;
-                                            f.uv1 = *uv1;
-                                            data = target_data;
-                                            code = &data.proto.code[..];
-                                            k = &data.constants[..];
-                                            kh = &data.const_hashes[..];
-                                            continue;
+                                    if let Ok(lf) = self.heap.get(target_cl) {
+                                        let target_proto = lf.proto;
+                                        let (uv0, uv1) = lf.upvals.first_two();
+                                        let target_idx =
+                                            target_proto.index() as usize & PROTO_CACHE_MASK;
+                                        if let Some((cached_p, target_data)) =
+                                            &self.proto_cache[target_idx]
+                                        {
+                                            if *cached_p == target_proto {
+                                                let fsize =
+                                                    usize::from(target_data.proto.maxstacksize);
+                                                let nfixparams =
+                                                    usize::from(target_data.proto.numparams);
+                                                ci = self.op_call_self(
+                                                    &mut f, ra, fsize, nfixparams, i,
+                                                )?;
+                                                f.cl = target_cl;
+                                                f.proto = target_proto;
+                                                f.uv0 = uv0;
+                                                f.uv1 = uv1;
+                                                continue;
+                                            }
                                         }
                                     }
                                 }
@@ -1873,14 +2078,18 @@ impl State {
                         }
                     },
                     op::Return | op::Return0 | op::Return1 => {
-                        let op = OpCode::ALL[opcode as usize];
+                        let op = match opcode {
+                            op::Return0 => OpCode::Return0,
+                            op::Return1 => OpCode::Return1,
+                            _ => OpCode::Return,
+                        };
                         if self.op_return(&f, i, op)? {
                             return Ok(());
                         }
                         ci -= 1;
                         let caller_frame = &self.thread.frames[ci];
                         let caller_func = caller_frame.func;
-                        let caller_pc = caller_frame.savedpc;
+                        let caller_pc = caller_frame.savedpc as usize;
                         if self.heap.upval_epoch == cached_epoch {
                             let caller_val = self.thread.stack[caller_func];
                             if matches!(caller_val, Value::LuaFunction(cl) if cl == f.cl) {
@@ -1890,21 +2099,22 @@ impl State {
                                 continue;
                             }
                             if let Value::LuaFunction(caller_cl) = caller_val {
-                                let caller_idx = caller_cl.index() as usize & CACHE_MASK;
-                                if let Some((cached_cl, caller_data, uv0, uv1)) =
-                                    &proto_cache[caller_idx]
-                                {
-                                    if *cached_cl == caller_cl {
+                                if let Ok(lf) = self.heap.get(caller_cl) {
+                                    let caller_proto = lf.proto;
+                                    let (uv0, uv1) = lf.upvals.first_two();
+                                    let caller_idx =
+                                        caller_proto.index() as usize & PROTO_CACHE_MASK;
+                                    if matches!(
+                                        &self.proto_cache[caller_idx],
+                                        Some((cached_p, _)) if *cached_p == caller_proto
+                                    ) {
                                         f.ci = ci;
                                         f.base = caller_func + 1;
                                         f.pc = caller_pc;
                                         f.cl = caller_cl;
-                                        f.uv0 = *uv0;
-                                        f.uv1 = *uv1;
-                                        data = caller_data;
-                                        code = &data.proto.code[..];
-                                        k = &data.constants[..];
-                                        kh = &data.const_hashes[..];
+                                        f.proto = caller_proto;
+                                        f.uv0 = uv0;
+                                        f.uv1 = uv1;
                                         continue;
                                     }
                                 }
@@ -1938,21 +2148,1882 @@ impl State {
     }
 }
 
+/// `u32` opcode constants for [`exec_fast`] so matching `i & 0x7f` stays 32-bit
+/// and avoids an extra 8-bit truncation/mask pair in the dispatch header.
+#[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+mod op32 {
+    use crate::compile::opcodes::op;
+    pub const MOVE: u32 = op::Move as u32;
+    pub const LOADI: u32 = op::LoadI as u32;
+    pub const LOADF: u32 = op::LoadF as u32;
+    pub const LOADK: u32 = op::LoadK as u32;
+    pub const LOADKX: u32 = op::LoadKX as u32;
+    pub const LOADFALSE: u32 = op::LoadFalse as u32;
+    pub const LFALSESKIP: u32 = op::LFalseSkip as u32;
+    pub const LOADTRUE: u32 = op::LoadTrue as u32;
+    pub const LOADNIL: u32 = op::LoadNil as u32;
+    pub const GETUPVAL: u32 = op::GetUpval as u32;
+    pub const SETUPVAL: u32 = op::SetUpval as u32;
+    pub const GETTABUP: u32 = op::GetTabUp as u32;
+    pub const GETTABLE: u32 = op::GetTable as u32;
+    pub const GETI: u32 = op::GetI as u32;
+    pub const GETFIELD: u32 = op::GetField as u32;
+    pub const SETTABUP: u32 = op::SetTabUp as u32;
+    pub const SETTABLE: u32 = op::SetTable as u32;
+    pub const SETI: u32 = op::SetI as u32;
+    pub const SETFIELD: u32 = op::SetField as u32;
+    pub const NEWTABLE: u32 = op::NewTable as u32;
+    pub const OPSELF: u32 = op::OpSelf as u32;
+    pub const ADDI: u32 = op::AddI as u32;
+    pub const ADDK: u32 = op::AddK as u32;
+    pub const SUBK: u32 = op::SubK as u32;
+    pub const MULK: u32 = op::MulK as u32;
+    pub const MODK: u32 = op::ModK as u32;
+    pub const DIVK: u32 = op::DivK as u32;
+    pub const IDIVK: u32 = op::IDivK as u32;
+    pub const BANDK: u32 = op::BAndK as u32;
+    pub const BORK: u32 = op::BOrK as u32;
+    pub const BXORK: u32 = op::BXorK as u32;
+    pub const SHLI: u32 = op::ShlI as u32;
+    pub const SHRI: u32 = op::ShrI as u32;
+    pub const ADD: u32 = op::Add as u32;
+    pub const SUB: u32 = op::Sub as u32;
+    pub const MUL: u32 = op::Mul as u32;
+    pub const MOD: u32 = op::Mod as u32;
+    pub const DIV: u32 = op::Div as u32;
+    pub const IDIV: u32 = op::IDiv as u32;
+    pub const BAND: u32 = op::BAnd as u32;
+    pub const BOR: u32 = op::BOr as u32;
+    pub const BXOR: u32 = op::BXor as u32;
+    pub const SHL: u32 = op::Shl as u32;
+    pub const SHR: u32 = op::Shr as u32;
+    pub const UNM: u32 = op::Unm as u32;
+    pub const BNOT: u32 = op::BNot as u32;
+    pub const NOT: u32 = op::Not as u32;
+    pub const LEN: u32 = op::Len as u32;
+    pub const JMP: u32 = op::Jmp as u32;
+    pub const EQ: u32 = op::Eq as u32;
+    pub const LT: u32 = op::Lt as u32;
+    pub const LE: u32 = op::Le as u32;
+    pub const EQK: u32 = op::EqK as u32;
+    pub const EQI: u32 = op::EqI as u32;
+    pub const LTI: u32 = op::LtI as u32;
+    pub const LEI: u32 = op::LeI as u32;
+    pub const GTI: u32 = op::GtI as u32;
+    pub const GEI: u32 = op::GeI as u32;
+    pub const TEST: u32 = op::Test as u32;
+    pub const TESTSET: u32 = op::TestSet as u32;
+    pub const CALL: u32 = op::Call as u32;
+    pub const TAILCALL: u32 = op::TailCall as u32;
+    pub const RETURN: u32 = op::Return as u32;
+    pub const RETURN0: u32 = op::Return0 as u32;
+    pub const RETURN1: u32 = op::Return1 as u32;
+    pub const FORLOOP: u32 = op::ForLoop as u32;
+    pub const TFORCALL: u32 = op::TForCall as u32;
+    pub const TFORLOOP: u32 = op::TForLoop as u32;
+    pub const SETLIST: u32 = op::SetList as u32;
+    pub const CLOSURE: u32 = op::Closure as u32;
+}
+
+/// Reason the fast interpreter returned to [`State::execute`].
+#[cfg(not(feature = "opcode-stats"))]
+pub(super) enum FastExit {
+    ReloadFrame,
+    Trap,
+    Stale,
+    RustCall(u32, Gc<RustFunction>),
+    TForRustCall(u32, Gc<RustFunction>),
+    #[cfg(not(debug_assertions))]
+    TailRustCall(u32),
+    SlowOp(u32),
+    /// Internal signal from threaded `OP_CALL`/`OP_RETURN*` handlers to re-split
+    /// the 256-slot register window at the updated `vm.base`.
+    #[cfg(not(debug_assertions))]
+    WindowSwitch,
+}
+
+/// Tight, unhooked inner dispatch loop operating on a 256-slot `[Value; 256]`
+/// register window split-borrowed from `stack`.
+///
+/// Every register index (`u8`, `0..=255`) accesses `regs` with zero bounds
+/// checks, zero `base +` additions, and zero `stack.ptr`/`stack.len` reloads.
+/// Cold paths (metamethods, Rust calls, allocations, errors, hooks) return
+/// `FastExit::SlowOp(i)` so their machinery stays out of this loop's register
+/// allocation and instruction cache footprint.
+#[cfg(not(feature = "opcode-stats"))]
+pub(super) struct FastCtx<'a> {
+    pub(super) open_upvals: &'a mut Vec<(usize, Gc<Upvalue>)>,
+    pub(super) thread_ref: Gc<Thread>,
+    pub(super) interrupt: &'a AtomicBool,
+    pub(super) proto_cache: &'a [Option<CachedProto>; PROTO_CACHE_SIZE],
+    pub(super) fast_stack_limit: usize,
+    pub(super) tm_index: (Gc<LuaString>, u32),
+    pub(super) tbc_empty: bool,
+    pub(super) cont_empty: bool,
+    pub(super) no_gc_stress: bool,
+    #[cfg(not(debug_assertions))]
+    pub(super) exit: FastExit,
+}
+
+/// Out-of-line fast path for table `__index` metatable chains inside the fast
+/// interpreter. Walks up to 8 table-to-table `__index` hops without leaving
+/// the fast loop.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline(never)]
+pub(super) fn fast_index_chain(
+    heap: &Heap,
+    mut mt_h: Gc<Table>,
+    s: Gc<LuaString>,
+    hash: u32,
+    tm_index: (Gc<LuaString>, u32),
+) -> Option<Value> {
+    let flag = 1 << (TagMethod::Index as u8);
+    for _ in 0..8 {
+        let mt = heap.get(mt_h).ok()?;
+        let tm = mt.fast_tm(tm_index.0, tm_index.1, flag);
+        let Value::Table(target_h) = tm else {
+            return tm.is_nil().then_some(Value::Nil);
+        };
+        let target = heap.get(target_h).ok()?;
+        let v = target.get_short_str(s, hash);
+        if !v.is_nil() {
+            return Some(v);
+        }
+        match target.metatable() {
+            Some(next_mt) => mt_h = next_mt,
+            None => return Some(Value::Nil),
+        }
+    }
+    None
+}
+
+/// Out-of-line helper for `OP_CLOSURE` inside `exec_fast` so closure
+/// construction doesn't add register pressure to the hot dispatch loop.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline(never)]
+pub(super) fn fast_closure(
+    heap: &mut Heap,
+    open_upvals: &mut Vec<(usize, Gc<Upvalue>)>,
+    thread_ref: Gc<Thread>,
+    cur_data: &ProtoData,
+    f: &Frame,
+    base: usize,
+    i: u32,
+) -> Option<Value> {
+    if heap.memory_limit().is_some() || heap.debt() <= 256 {
+        return None;
+    }
+    let bx = (i >> 15) as usize;
+    let child_p = cur_data.protos[bx];
+    let proto_obj = heap.get(child_p).ok()?;
+    let nups = proto_obj.data.proto.upvalues.len();
+    if nups > 2 || (nups > 0 && open_upvals.len() + nups > open_upvals.capacity()) {
+        return None;
+    }
+    let child_data = proto_obj.data.clone();
+    let mut resolve_uv = |desc: &crate::compile::proto::UpvalDesc| -> Option<Gc<Upvalue>> {
+        let idx = usize::from(desc.idx);
+        if desc.instack {
+            let level = base + idx;
+            let mut pos = open_upvals.len();
+            while pos > 0 {
+                let (slot, uv) = open_upvals[pos - 1];
+                if slot == level {
+                    return Some(uv);
+                }
+                if slot < level {
+                    break;
+                }
+                pos -= 1;
+            }
+            let uv = heap.alloc(Upvalue::Open {
+                thread: thread_ref,
+                index: level,
+            });
+            if pos == open_upvals.len() {
+                open_upvals.push((level, uv));
+            } else {
+                open_upvals.insert(pos, (level, uv));
+            }
+            Some(uv)
+        } else {
+            match idx {
+                0 => f.uv0,
+                1 => f.uv1,
+                _ => heap.get(f.cl).ok().map(|cl| cl.upvals[idx]),
+            }
+        }
+    };
+    let upvals = match nups {
+        0 => crate::value::Upvals::Inline0,
+        1 => crate::value::Upvals::Inline1([resolve_uv(&child_data.proto.upvalues[0])?]),
+        2 => crate::value::Upvals::Inline2([
+            resolve_uv(&child_data.proto.upvalues[0])?,
+            resolve_uv(&child_data.proto.upvalues[1])?,
+        ]),
+        _ => return None,
+    };
+    let cl = heap.alloc(LuaFunction {
+        proto: child_p,
+        data: child_data,
+        upvals,
+    });
+    Some(Value::LuaFunction(cl))
+}
+
+/// Out-of-line helper for closing open upvalues on `OP_RETURN k=1` inside
+/// `exec_fast`.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline(never)]
+pub(super) fn fast_close_upvals(
+    heap: &mut Heap,
+    open_upvals: &mut Vec<(usize, Gc<Upvalue>)>,
+    regs: &[Value; 256],
+    base: usize,
+) -> Option<bool> {
+    while let Some(&(slot, uv)) = open_upvals.last() {
+        if slot < base {
+            break;
+        }
+        let off = slot - base;
+        if off >= 256 {
+            return None; // fall back to SlowOp
+        }
+        open_upvals.pop();
+        if heap.close_upvalue(uv, regs[off]).is_err() {
+            return Some(false); // stale
+        }
+    }
+    Some(true)
+}
+
+#[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+#[inline(never)]
+fn exec_fast(
+    heap: &mut Heap,
+    stack: &mut [Value],
+    frames: &mut Vec<CallInfo>,
+    top: &mut usize,
+    f: &mut Frame,
+    ctx: &mut FastCtx<'_>,
+) -> FastExit {
+    let mut ci = f.ci;
+    let mut base = f.base;
+    let mut pc = f.pc;
+    let init_idx = f.proto.index() as usize & PROTO_CACHE_MASK;
+    let Some((init_p, init_data)) = &ctx.proto_cache[init_idx] else {
+        return FastExit::ReloadFrame;
+    };
+    if *init_p != f.proto {
+        return FastExit::ReloadFrame;
+    }
+    let mut cur_data = init_data;
+    let mut code = &cur_data.proto.code[..];
+
+    macro_rules! fast_arith_rr {
+        ($regs:expr, $pc:expr, $i:expr, |$x:ident, $y:ident| $int:expr, $op:tt) => {{
+            let a = (($i >> 7) & 0xff) as usize;
+            let b = (($i >> 16) & 0xff) as usize;
+            let c = ($i >> 24) as usize;
+            match ($regs[b], $regs[c]) {
+                (Value::Integer($x), Value::Integer($y)) => {
+                    $regs[a] = $int;
+                    $pc += 1;
+                }
+                (Value::Float($x), Value::Float($y)) => {
+                    $regs[a] = Value::Float($x $op $y);
+                    $pc += 1;
+                }
+                (Value::Integer($x), Value::Float($y)) => {
+                    $regs[a] = Value::Float($x as f64 $op $y);
+                    $pc += 1;
+                }
+                (Value::Float($x), Value::Integer($y)) => {
+                    $regs[a] = Value::Float($x $op $y as f64);
+                    $pc += 1;
+                }
+                _ => {}
+            }
+        }};
+    }
+
+    macro_rules! fast_arith_rk {
+        ($regs:expr, $k:expr, $pc:expr, $i:expr, |$x:ident, $y:ident| $int:expr, $op:tt) => {{
+            let a = (($i >> 7) & 0xff) as usize;
+            let b = (($i >> 16) & 0xff) as usize;
+            let c = ($i >> 24) as usize;
+            if let Some(&v2) = $k.get(c) {
+                match (v2, $regs[b]) {
+                    (Value::Integer($y), Value::Integer($x)) => {
+                        $regs[a] = $int;
+                        $pc += 1;
+                    }
+                    (Value::Float($y), Value::Float($x)) => {
+                        $regs[a] = Value::Float($x $op $y);
+                        $pc += 1;
+                    }
+                    (Value::Float($y), Value::Integer($x)) => {
+                        $regs[a] = Value::Float($x as f64 $op $y);
+                        $pc += 1;
+                    }
+                    (Value::Integer($y), Value::Float($x)) => {
+                        $regs[a] = Value::Float($x $op $y as f64);
+                        $pc += 1;
+                    }
+                    _ => {}
+                }
+            }
+        }};
+    }
+
+    macro_rules! fast_cond_jump {
+        ($code:expr, $pc:expr, $i:expr, $cond:expr) => {{
+            if $cond != (($i & (1 << 15)) != 0) {
+                $pc += 1;
+            } else {
+                let ni = $code[$pc];
+                let sj = arg_sj(ni);
+                $pc = $pc.wrapping_add_signed(sj as isize + 1);
+                if sj < 0 && ctx.interrupt.load(Ordering::Relaxed) {
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = $pc;
+                    return FastExit::Trap;
+                }
+            }
+        }};
+    }
+
+    'window: loop {
+        let (below, from_base) = stack.split_at_mut(base);
+        let Some((regs, _)) = from_base.split_first_chunk_mut::<256>() else {
+            f.ci = ci;
+            f.base = base;
+            f.pc = pc;
+            return FastExit::ReloadFrame;
+        };
+        loop {
+            let i = code[pc];
+            pc += 1;
+            match i & 0x7f {
+                op32::MOVE => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    regs[a] = regs[b];
+                }
+                op32::LOADI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    regs[a] = Value::Integer(i64::from(arg_sbx(i)));
+                }
+                op32::LOADF => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    regs[a] = Value::Float(f64::from(arg_sbx(i)));
+                }
+                op32::LOADK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    regs[a] = cur_data.constants[(i >> 15) as usize];
+                }
+                op32::LOADKX => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    regs[a] = cur_data.constants[arg_ax(code[pc]) as usize];
+                    pc += 1;
+                }
+                op32::LOADFALSE => {
+                    regs[((i >> 7) & 0xff) as usize] = Value::Boolean(false);
+                }
+                op32::LFALSESKIP => {
+                    regs[((i >> 7) & 0xff) as usize] = Value::Boolean(false);
+                    pc += 1;
+                }
+                op32::LOADTRUE => {
+                    regs[((i >> 7) & 0xff) as usize] = Value::Boolean(true);
+                }
+                op32::LOADNIL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    if a + b < 256 {
+                        regs[a..=a + b].fill(Value::Nil);
+                    } else {
+                        f.ci = ci;
+                        f.base = base;
+                        f.pc = pc;
+                        return FastExit::SlowOp(i);
+                    }
+                }
+                op32::GETUPVAL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let uv = match b {
+                        0 => f.uv0,
+                        1 => f.uv1,
+                        _ => None,
+                    };
+                    let uv = match uv {
+                        Some(uv) => uv,
+                        None => match heap.get(f.cl) {
+                            Ok(cl) => cl.upvals[b],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                    };
+                    let v = match heap.get(uv) {
+                        Ok(&Upvalue::Closed(v)) => v,
+                        Ok(&Upvalue::Open { thread, index }) => {
+                            if thread == ctx.thread_ref {
+                                if index < below.len() {
+                                    below[index]
+                                } else {
+                                    regs[(index - below.len()) & 0xff]
+                                }
+                            } else {
+                                match heap.get(thread) {
+                                    Ok(th) => th.stack[index],
+                                    Err(_) => {
+                                        f.ci = ci;
+                                        f.base = base;
+                                        f.pc = pc;
+                                        return FastExit::Stale;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Stale;
+                        }
+                    };
+                    regs[a] = v;
+                }
+                op32::SETUPVAL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let uv = match b {
+                        0 => f.uv0,
+                        1 => f.uv1,
+                        _ => None,
+                    };
+                    let uv = match uv {
+                        Some(uv) => uv,
+                        None => match heap.get(f.cl) {
+                            Ok(cl) => cl.upvals[b],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                    };
+                    let v = regs[a];
+                    match heap.upvalue_set(uv, v) {
+                        Ok(None) => {}
+                        Ok(Some((thread, index))) => {
+                            if thread == ctx.thread_ref {
+                                if index < below.len() {
+                                    below[index] = v;
+                                } else {
+                                    regs[(index - below.len()) & 0xff] = v;
+                                }
+                            } else {
+                                match heap.get_mut(thread) {
+                                    Ok(th) => th.stack[index] = v,
+                                    Err(_) => {
+                                        f.ci = ci;
+                                        f.base = base;
+                                        f.pc = pc;
+                                        return FastExit::Stale;
+                                    }
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Stale;
+                        }
+                    }
+                }
+                op32::GETTABUP => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    let uv = match b {
+                        0 => f.uv0,
+                        1 => f.uv1,
+                        _ => None,
+                    };
+                    let uv = match uv {
+                        Some(uv) => uv,
+                        None => match heap.get(f.cl) {
+                            Ok(cl) => cl.upvals[b],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                    };
+                    let t = match heap.get(uv) {
+                        Ok(&Upvalue::Closed(v)) => v,
+                        Ok(&Upvalue::Open { thread, index }) if thread == ctx.thread_ref => {
+                            if index < below.len() {
+                                below[index]
+                            } else {
+                                regs[(index - below.len()) & 0xff]
+                            }
+                        }
+                        Ok(&Upvalue::Open { thread, index }) => match heap.get(thread) {
+                            Ok(th) => th.stack[index],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                        Err(_) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Stale;
+                        }
+                    };
+                    if let Value::Table(h) = t {
+                        if let Some(&Some((s, hash))) = cur_data.const_hashes.get(c) {
+                            match heap.get(h) {
+                                Ok(table) => {
+                                    let v = table.get_short_str(s, hash);
+                                    if !v.is_nil() {
+                                        regs[a] = v;
+                                        continue;
+                                    }
+                                    if table.metatable().is_none() {
+                                        regs[a] = Value::Nil;
+                                        continue;
+                                    }
+                                }
+                                Err(_) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::GETFIELD => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let Value::Table(h) = regs[b] {
+                        if let Some(&Some((s, hash))) = cur_data.const_hashes.get(c) {
+                            match heap.get(h) {
+                                Ok(table) => {
+                                    let v = table.get_short_str(s, hash);
+                                    if !v.is_nil() {
+                                        regs[a] = v;
+                                        continue;
+                                    }
+                                    match table.metatable() {
+                                        None => {
+                                            regs[a] = Value::Nil;
+                                            continue;
+                                        }
+                                        Some(mt_h) => {
+                                            if let Some(v) =
+                                                fast_index_chain(heap, mt_h, s, hash, ctx.tm_index)
+                                            {
+                                                regs[a] = v;
+                                                continue;
+                                            }
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::OPSELF => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if a < 255 {
+                        let t = regs[b];
+                        regs[a + 1] = t;
+                        if let Value::Table(h) = t {
+                            if let Some(&Some((s, hash))) = cur_data.const_hashes.get(c) {
+                                match heap.get(h) {
+                                    Ok(table) => {
+                                        let v = table.get_short_str(s, hash);
+                                        if !v.is_nil() {
+                                            regs[a] = v;
+                                            continue;
+                                        }
+                                        match table.metatable() {
+                                            None => {
+                                                regs[a] = Value::Nil;
+                                                continue;
+                                            }
+                                            Some(mt_h) => {
+                                                if let Some(v) = fast_index_chain(
+                                                    heap,
+                                                    mt_h,
+                                                    s,
+                                                    hash,
+                                                    ctx.tm_index,
+                                                ) {
+                                                    regs[a] = v;
+                                                    continue;
+                                                }
+                                            }
+                                        }
+                                    }
+                                    Err(_) => {
+                                        f.ci = ci;
+                                        f.base = base;
+                                        f.pc = pc;
+                                        return FastExit::Stale;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::GETI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let key = i64::from(i >> 24);
+                    if let Value::Table(h) = regs[b] {
+                        match heap.get(h) {
+                            Ok(table) => {
+                                let v = table.get_int(key);
+                                if !v.is_nil() {
+                                    regs[a] = v;
+                                    continue;
+                                }
+                                if table.metatable().is_none() {
+                                    regs[a] = Value::Nil;
+                                    continue;
+                                }
+                            }
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::GETTABLE => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let Value::Table(h) = regs[b] {
+                        if let Value::Integer(key) = regs[c] {
+                            match heap.get(h) {
+                                Ok(table) => {
+                                    let v = table.get_int(key);
+                                    if !v.is_nil() {
+                                        regs[a] = v;
+                                        continue;
+                                    }
+                                    if table.metatable().is_none() {
+                                        regs[a] = Value::Nil;
+                                        continue;
+                                    }
+                                }
+                                Err(_) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                            }
+                        } else {
+                            let key = regs[c];
+                            match heap.table_get(h, key) {
+                                Ok(v) if !v.is_nil() => {
+                                    regs[a] = v;
+                                    continue;
+                                }
+                                Ok(_) => {
+                                    if let Ok(table) = heap.get(h) {
+                                        if table.metatable().is_none() {
+                                            regs[a] = Value::Nil;
+                                            continue;
+                                        }
+                                    }
+                                }
+                                Err(_) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::SETFIELD => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let Value::Table(h) = regs[a] {
+                        let v = if (i & (1 << 15)) != 0 {
+                            cur_data.constants[c]
+                        } else {
+                            regs[c]
+                        };
+                        if let Some(&Some((s, hash))) = cur_data.const_hashes.get(b) {
+                            if let Ok(true) = heap.table_fast_set_short_str(h, s, hash, v) {
+                                continue;
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::SETTABUP => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    let v = if (i & (1 << 15)) != 0 {
+                        cur_data.constants[c]
+                    } else {
+                        regs[c]
+                    };
+                    let uv = match a {
+                        0 => f.uv0,
+                        1 => f.uv1,
+                        _ => None,
+                    };
+                    let uv = match uv {
+                        Some(uv) => uv,
+                        None => match heap.get(f.cl) {
+                            Ok(cl) => cl.upvals[a],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                    };
+                    let t = match heap.get(uv) {
+                        Ok(&Upvalue::Closed(t)) => t,
+                        Ok(&Upvalue::Open { thread, index }) if thread == ctx.thread_ref => {
+                            if index < below.len() {
+                                below[index]
+                            } else {
+                                regs[(index - below.len()) & 0xff]
+                            }
+                        }
+                        Ok(&Upvalue::Open { thread, index }) => match heap.get(thread) {
+                            Ok(th) => th.stack[index],
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                        Err(_) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Stale;
+                        }
+                    };
+                    if let Value::Table(h) = t {
+                        if let Some(&Some((s, hash))) = cur_data.const_hashes.get(b) {
+                            if let Ok(true) = heap.table_fast_set_short_str(h, s, hash, v) {
+                                continue;
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::SETI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = i64::from((i >> 16) & 0xff);
+                    let c = (i >> 24) as usize;
+                    if let Value::Table(h) = regs[a] {
+                        let v = if (i & (1 << 15)) != 0 {
+                            cur_data.constants[c]
+                        } else {
+                            regs[c]
+                        };
+                        if let Ok(true) = heap.table_fast_set_int(h, b, v) {
+                            continue;
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::SETTABLE => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let Value::Table(h) = regs[a] {
+                        let v = if (i & (1 << 15)) != 0 {
+                            cur_data.constants[c]
+                        } else {
+                            regs[c]
+                        };
+                        let res = match regs[b] {
+                            Value::Integer(key) => heap.table_fast_set_int(h, key, v),
+                            key => heap.table_fast_set(h, key, v),
+                        };
+                        if let Ok(true) = res {
+                            continue;
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::ADDI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let imm = arg_sc(i);
+                    match regs[b] {
+                        Value::Integer(x) => {
+                            regs[a] = Value::Integer(x.wrapping_add(i64::from(imm)));
+                            pc += 1;
+                        }
+                        Value::Float(x) => {
+                            regs[a] = Value::Float(x + f64::from(imm));
+                            pc += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                op32::ADD => {
+                    fast_arith_rr!(regs, pc, i, |x, y| Value::Integer(x.wrapping_add(y)), +)
+                }
+                op32::SUB => {
+                    fast_arith_rr!(regs, pc, i, |x, y| Value::Integer(x.wrapping_sub(y)), -)
+                }
+                op32::MUL => {
+                    fast_arith_rr!(regs, pc, i, |x, y| Value::Integer(x.wrapping_mul(y)), *)
+                }
+                op32::DIV => {
+                    fast_arith_rr!(regs, pc, i, |x, y| Value::Float(x as f64 / y as f64), /)
+                }
+                op32::ADDK => {
+                    fast_arith_rk!(
+                        regs,
+                        cur_data.constants,
+                        pc,
+                        i,
+                        |x, y| Value::Integer(x.wrapping_add(y)),
+                        +
+                    )
+                }
+                op32::SUBK => {
+                    fast_arith_rk!(
+                        regs,
+                        cur_data.constants,
+                        pc,
+                        i,
+                        |x, y| Value::Integer(x.wrapping_sub(y)),
+                        -
+                    )
+                }
+                op32::MULK => {
+                    fast_arith_rk!(
+                        regs,
+                        cur_data.constants,
+                        pc,
+                        i,
+                        |x, y| Value::Integer(x.wrapping_mul(y)),
+                        *
+                    )
+                }
+                op32::DIVK => {
+                    fast_arith_rk!(
+                        regs,
+                        cur_data.constants,
+                        pc,
+                        i,
+                        |x, y| Value::Float(x as f64 / y as f64),
+                        /
+                    )
+                }
+                op32::IDIV => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    match (regs[b], regs[c]) {
+                        (Value::Integer(x), Value::Integer(y)) => {
+                            if let Some(r) = idiv(x, y) {
+                                regs[a] = Value::Integer(r);
+                                pc += 1;
+                            } else {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::SlowOp(i);
+                            }
+                        }
+                        (Value::Float(x), Value::Float(y)) => {
+                            regs[a] = Value::Float(floor(x / y));
+                            pc += 1;
+                        }
+                        (Value::Integer(x), Value::Float(y)) => {
+                            regs[a] = Value::Float(floor(x as f64 / y));
+                            pc += 1;
+                        }
+                        (Value::Float(x), Value::Integer(y)) => {
+                            regs[a] = Value::Float(floor(x / y as f64));
+                            pc += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                op32::IDIVK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    match (cur_data.constants[c], regs[b]) {
+                        (Value::Integer(y), Value::Integer(x)) => {
+                            if let Some(r) = idiv(x, y) {
+                                regs[a] = Value::Integer(r);
+                                pc += 1;
+                            } else {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::SlowOp(i);
+                            }
+                        }
+                        (Value::Float(y), Value::Float(x)) => {
+                            regs[a] = Value::Float(floor(x / y));
+                            pc += 1;
+                        }
+                        (Value::Float(y), Value::Integer(x)) => {
+                            regs[a] = Value::Float(floor(x as f64 / y));
+                            pc += 1;
+                        }
+                        (Value::Integer(y), Value::Float(x)) => {
+                            regs[a] = Value::Float(floor(x / y as f64));
+                            pc += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                op32::MOD => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    match (regs[b], regs[c]) {
+                        (Value::Integer(x), Value::Integer(y)) => {
+                            if let Some(r) = imod(x, y) {
+                                regs[a] = Value::Integer(r);
+                                pc += 1;
+                            } else {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::SlowOp(i);
+                            }
+                        }
+                        (Value::Float(x), Value::Float(y)) => {
+                            regs[a] = Value::Float(fmod(x, y));
+                            pc += 1;
+                        }
+                        (Value::Integer(x), Value::Float(y)) => {
+                            regs[a] = Value::Float(fmod(x as f64, y));
+                            pc += 1;
+                        }
+                        (Value::Float(x), Value::Integer(y)) => {
+                            regs[a] = Value::Float(fmod(x, y as f64));
+                            pc += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                op32::MODK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    match (cur_data.constants[c], regs[b]) {
+                        (Value::Integer(y), Value::Integer(x)) => {
+                            if let Some(r) = imod(x, y) {
+                                regs[a] = Value::Integer(r);
+                                pc += 1;
+                            } else {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::SlowOp(i);
+                            }
+                        }
+                        (Value::Float(y), Value::Float(x)) => {
+                            regs[a] = Value::Float(fmod(x, y));
+                            pc += 1;
+                        }
+                        (Value::Float(y), Value::Integer(x)) => {
+                            regs[a] = Value::Float(fmod(x as f64, y));
+                            pc += 1;
+                        }
+                        (Value::Integer(y), Value::Float(x)) => {
+                            regs[a] = Value::Float(fmod(x, y as f64));
+                            pc += 1;
+                        }
+                        _ => {}
+                    }
+                }
+                op32::BAND => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x & y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x & y);
+                        pc += 1;
+                    }
+                }
+                op32::BOR => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x | y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x | y);
+                        pc += 1;
+                    }
+                }
+                op32::BXOR => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x ^ y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], regs[c]) {
+                        regs[a] = Value::Integer(x ^ y);
+                        pc += 1;
+                    }
+                }
+                op32::BANDK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    let kc = cur_data.constants[c];
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], kc) {
+                        regs[a] = Value::Integer(x & y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], kc) {
+                        regs[a] = Value::Integer(x & y);
+                        pc += 1;
+                    }
+                }
+                op32::BORK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    let kc = cur_data.constants[c];
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], kc) {
+                        regs[a] = Value::Integer(x | y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], kc) {
+                        regs[a] = Value::Integer(x | y);
+                        pc += 1;
+                    }
+                }
+                op32::BXORK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    let kc = cur_data.constants[c];
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], kc) {
+                        regs[a] = Value::Integer(x ^ y);
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], kc) {
+                        regs[a] = Value::Integer(x ^ y);
+                        pc += 1;
+                    }
+                }
+                op32::SHL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], regs[c]) {
+                        regs[a] = Value::Integer(shiftl(x, y));
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], regs[c]) {
+                        regs[a] = Value::Integer(shiftl(x, y));
+                        pc += 1;
+                    }
+                }
+                op32::SHR => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let c = (i >> 24) as usize;
+                    if let (Value::Integer(x), Value::Integer(y)) = (regs[b], regs[c]) {
+                        regs[a] = Value::Integer(shiftl(x, y.wrapping_neg()));
+                        pc += 1;
+                    } else if let Some((x, y)) = int_operands(regs[b], regs[c]) {
+                        regs[a] = Value::Integer(shiftl(x, y.wrapping_neg()));
+                        pc += 1;
+                    }
+                }
+                op32::SHLI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    if let Some(x) = to_integer_ns(regs[b]) {
+                        regs[a] = Value::Integer(shiftl(i64::from(arg_sc(i)), x));
+                        pc += 1;
+                    }
+                }
+                op32::SHRI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    if let Some(x) = to_integer_ns(regs[b]) {
+                        regs[a] = Value::Integer(shiftl(x, -i64::from(arg_sc(i))));
+                        pc += 1;
+                    }
+                }
+                op32::NOT => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    regs[a] = Value::Boolean(is_false(regs[b]));
+                }
+                op32::UNM => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    match regs[b] {
+                        Value::Integer(x) => regs[a] = Value::Integer(x.wrapping_neg()),
+                        Value::Float(x) => regs[a] = Value::Float(-x),
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    }
+                }
+                op32::BNOT => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    if let Some(x) = to_integer_ns(regs[b]) {
+                        regs[a] = Value::Integer(!x);
+                    } else {
+                        f.ci = ci;
+                        f.base = base;
+                        f.pc = pc;
+                        return FastExit::SlowOp(i);
+                    }
+                }
+                op32::LEN => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    match regs[b] {
+                        Value::String(s) => match heap.get(s) {
+                            Ok(s) => regs[a] = Value::Integer(s.len() as i64),
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                        Value::Table(h) => match heap.get(h) {
+                            Ok(t) if t.metatable().is_none() => match heap.table_len(h) {
+                                Ok(len) => regs[a] = Value::Integer(len),
+                                Err(_) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                            },
+                            Ok(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::SlowOp(i);
+                            }
+                            Err(_) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Stale;
+                            }
+                        },
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    }
+                }
+                op32::JMP => {
+                    let sj = arg_sj(i);
+                    pc = pc.wrapping_add_signed(sj as isize);
+                    if sj < 0 && ctx.interrupt.load(Ordering::Relaxed) {
+                        f.ci = ci;
+                        f.base = base;
+                        f.pc = pc;
+                        return FastExit::Trap;
+                    }
+                }
+                op32::TEST => {
+                    let cond = !is_false(regs[((i >> 7) & 0xff) as usize]);
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::TESTSET => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let rb = regs[b];
+                    let cond = !is_false(rb);
+                    if cond == ((i & (1 << 15)) != 0) {
+                        regs[a] = rb;
+                    }
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::EQI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let im = arg_sb(i);
+                    let cond = match regs[a] {
+                        Value::Integer(x) => x == i64::from(im),
+                        Value::Float(x) => x == f64::from(im),
+                        _ => false,
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::LTI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let im = arg_sb(i);
+                    let cond = match regs[a] {
+                        Value::Integer(x) => x < i64::from(im),
+                        Value::Float(x) => x < f64::from(im),
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::LEI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let im = arg_sb(i);
+                    let cond = match regs[a] {
+                        Value::Integer(x) => x <= i64::from(im),
+                        Value::Float(x) => x <= f64::from(im),
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::GTI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let im = arg_sb(i);
+                    let cond = match regs[a] {
+                        Value::Integer(x) => x > i64::from(im),
+                        Value::Float(x) => x > f64::from(im),
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::GEI => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let im = arg_sb(i);
+                    let cond = match regs[a] {
+                        Value::Integer(x) => x >= i64::from(im),
+                        Value::Float(x) => x >= f64::from(im),
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::LT => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let cond = match (regs[a], regs[b]) {
+                        (Value::Integer(x), Value::Integer(y)) => x < y,
+                        (Value::Float(x), Value::Float(y)) => x < y,
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::LE => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let cond = match (regs[a], regs[b]) {
+                        (Value::Integer(x), Value::Integer(y)) => x <= y,
+                        (Value::Float(x), Value::Float(y)) => x <= y,
+                        _ => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::EQ => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let cond = match (regs[a], regs[b]) {
+                        (Value::Integer(x), Value::Integer(y)) => x == y,
+                        (Value::Float(x), Value::Float(y)) => x == y,
+                        (Value::Boolean(x), Value::Boolean(y)) => x == y,
+                        (Value::Nil, Value::Nil) => true,
+                        (Value::Table(x), Value::Table(y)) if x == y => true,
+                        (Value::String(x), Value::String(y)) if x == y => true,
+                        (Value::Table(_), Value::Table(_))
+                        | (Value::Userdata(_), Value::Userdata(_))
+                        | (Value::String(_), Value::String(_))
+                        | (Value::Integer(_), Value::Float(_))
+                        | (Value::Float(_), Value::Integer(_)) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                        (Value::LuaFunction(x), Value::LuaFunction(y)) => x == y,
+                        (Value::RustFunction(x), Value::RustFunction(y)) => x == y,
+                        (Value::Thread(x), Value::Thread(y)) => x == y,
+                        (Value::LightUserdata(x), Value::LightUserdata(y)) => x == y,
+                        _ => false,
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::EQK => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    let cond = match heap.raw_equal(regs[a], cur_data.constants[b]) {
+                        Ok(c) => c,
+                        Err(_) => {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Stale;
+                        }
+                    };
+                    fast_cond_jump!(code, pc, i, cond);
+                }
+                op32::FORLOOP => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    if a <= 253 {
+                        match (regs[a], regs[a + 1], regs[a + 2]) {
+                            (Value::Integer(count), Value::Integer(step), Value::Integer(idx)) => {
+                                if count != 0 {
+                                    regs[a] = Value::Integer((count as u64 - 1) as i64);
+                                    regs[a + 2] = Value::Integer(idx.wrapping_add(step));
+                                    pc -= (i >> 15) as usize;
+                                    if ctx.interrupt.load(Ordering::Relaxed) {
+                                        f.ci = ci;
+                                        f.base = base;
+                                        f.pc = pc;
+                                        return FastExit::Trap;
+                                    }
+                                }
+                                continue;
+                            }
+                            (Value::Float(limit), Value::Float(step), Value::Float(idx)) => {
+                                let next = idx + step;
+                                if if 0.0 < step {
+                                    next <= limit
+                                } else {
+                                    limit <= next
+                                } {
+                                    regs[a + 2] = Value::Float(next);
+                                    pc -= (i >> 15) as usize;
+                                    if ctx.interrupt.load(Ordering::Relaxed) {
+                                        f.ci = ci;
+                                        f.base = base;
+                                        f.pc = pc;
+                                        return FastExit::Trap;
+                                    }
+                                }
+                                continue;
+                            }
+                            _ => {}
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::TFORCALL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    if a <= 250 {
+                        if let Value::RustFunction(rh) = regs[a] {
+                            regs[a + 5] = regs[a + 3];
+                            regs[a + 4] = regs[a + 1];
+                            regs[a + 3] = regs[a];
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::TForRustCall(i, rh);
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::TFORLOOP => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    if a <= 252 {
+                        if !regs[a + 3].is_nil() {
+                            pc -= (i >> 15) as usize;
+                            if ctx.interrupt.load(Ordering::Relaxed) {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::Trap;
+                            }
+                        }
+                        continue;
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::NEWTABLE => {
+                    if ctx.no_gc_stress && heap.memory_limit().is_none() && (i & (1 << 15)) == 0 {
+                        let mut b = arg_vb(i) as usize;
+                        let c = arg_vc(i) as usize;
+                        if b > 0 {
+                            b = 1 << (b - 1);
+                        }
+                        let est = core::mem::size_of::<Table>()
+                            + c * core::mem::size_of::<Value>()
+                            + b * 32;
+                        if heap.debt() > est as i64 {
+                            let t = heap.alloc_table(c, b);
+                            regs[((i >> 7) & 0xff) as usize] = Value::Table(t);
+                            pc += 1; // skip EXTRAARG
+                            continue;
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::SETLIST => {
+                    let n = arg_vb(i) as usize;
+                    if n != 0 && (i & (1 << 15)) == 0 && heap.memory_limit().is_none() {
+                        let a = ((i >> 7) & 0xff) as usize;
+                        if a + n < 256 {
+                            if let Value::Table(h) = regs[a] {
+                                let last = arg_vc(i) as usize + n;
+                                if heap
+                                    .table_set_list(h, last, &regs[a + 1..a + 1 + n])
+                                    .is_ok()
+                                {
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::CLOSURE => {
+                    if ctx.no_gc_stress {
+                        if let Some(cl_val) = fast_closure(
+                            heap,
+                            ctx.open_upvals,
+                            ctx.thread_ref,
+                            cur_data,
+                            f,
+                            base,
+                            i,
+                        ) {
+                            regs[((i >> 7) & 0xff) as usize] = cl_val;
+                            continue;
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::CALL => {
+                    let a = ((i >> 7) & 0xff) as usize;
+                    let b = ((i >> 16) & 0xff) as usize;
+                    if b != 0 {
+                        match regs[a] {
+                            Value::LuaFunction(target_cl) => {
+                                let ra = base + a;
+                                let new_base = ra + 1;
+                                let narg = b - 1;
+                                let arg_top = ra + b;
+                                if target_cl == f.cl {
+                                    let cur_nfixparams = usize::from(cur_data.proto.numparams);
+                                    if narg >= cur_nfixparams
+                                        && arg_top <= ctx.fast_stack_limit
+                                        && frames.len() < frames.capacity()
+                                    {
+                                        let cur_fsize = usize::from(cur_data.proto.maxstacksize);
+                                        frames[ci].savedpc = pc as u32;
+                                        let nresults = (i >> 24) as i32 - 1;
+                                        frames.push(CallInfo::lua(
+                                            ra,
+                                            new_base + cur_fsize,
+                                            nresults,
+                                            0,
+                                        ));
+                                        *top = arg_top;
+                                        ci += 1;
+                                        base = new_base;
+                                        pc = 0;
+                                        continue 'window;
+                                    }
+                                } else if let Ok(lf) = heap.get(target_cl) {
+                                    let target_proto = lf.proto;
+                                    let (u0, u1) = lf.upvals.first_two();
+                                    let td = if target_proto == f.proto {
+                                        Some(cur_data)
+                                    } else {
+                                        let pidx = target_proto.index() as usize & PROTO_CACHE_MASK;
+                                        match &ctx.proto_cache[pidx] {
+                                            Some((cp, td)) if *cp == target_proto => Some(td),
+                                            _ => None,
+                                        }
+                                    };
+                                    if let Some(td) = td {
+                                        let fsize = usize::from(td.proto.maxstacksize);
+                                        let nfixparams = usize::from(td.proto.numparams);
+                                        if narg >= nfixparams
+                                            && arg_top <= ctx.fast_stack_limit
+                                            && frames.len() < frames.capacity()
+                                        {
+                                            frames[ci].savedpc = pc as u32;
+                                            let nresults = (i >> 24) as i32 - 1;
+                                            frames.push(CallInfo::lua(
+                                                ra,
+                                                new_base + fsize,
+                                                nresults,
+                                                0,
+                                            ));
+                                            *top = arg_top;
+                                            ci += 1;
+                                            base = new_base;
+                                            pc = 0;
+                                            f.cl = target_cl;
+                                            f.uv0 = u0;
+                                            f.uv1 = u1;
+                                            if target_proto != f.proto {
+                                                f.proto = target_proto;
+                                                cur_data = td;
+                                                code = &cur_data.proto.code[..];
+                                            }
+                                            continue 'window;
+                                        }
+                                    }
+                                }
+                            }
+                            Value::RustFunction(rh) => {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = pc;
+                                return FastExit::RustCall(i, rh);
+                            }
+                            _ => {}
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                op32::TAILCALL => {
+                    let b_raw = ((i >> 16) & 0xff) as usize;
+                    if (i >> 24) == 0
+                        && (i & (1 << 15)) == 0
+                        && ctx.tbc_empty
+                        && base <= ctx.fast_stack_limit
+                    {
+                        let a = ((i >> 7) & 0xff) as usize;
+                        let b = if b_raw == 0 {
+                            top.saturating_sub(base + a)
+                        } else {
+                            b_raw
+                        };
+                        if b != 0 && a + b <= 256 {
+                            if let Value::LuaFunction(target_cl) = regs[a] {
+                                let narg = b - 1;
+                                let switched = if target_cl == f.cl {
+                                    Some((f.proto, cur_data, f.uv0, f.uv1))
+                                } else if let Ok(lf) = heap.get(target_cl) {
+                                    let target_proto = lf.proto;
+                                    let (u0, u1) = lf.upvals.first_two();
+                                    if target_proto == f.proto {
+                                        Some((target_proto, cur_data, u0, u1))
+                                    } else {
+                                        let pidx = target_proto.index() as usize & PROTO_CACHE_MASK;
+                                        match &ctx.proto_cache[pidx] {
+                                            Some((cp, td)) if *cp == target_proto => {
+                                                Some((target_proto, td, u0, u1))
+                                            }
+                                            _ => None,
+                                        }
+                                    }
+                                } else {
+                                    None
+                                };
+                                if let Some((target_proto, td, u0, u1)) = switched {
+                                    let fsize = usize::from(td.proto.maxstacksize);
+                                    let nfixparams = usize::from(td.proto.numparams);
+                                    if narg >= nfixparams {
+                                        let func = frames[ci].func;
+                                        below[func] = regs[a];
+                                        if narg > 0 {
+                                            regs.copy_within(a + 1..a + b, 0);
+                                        }
+                                        let frame = &mut frames[ci];
+                                        frame.top = base + fsize;
+                                        frame.savedpc = 0;
+                                        frame.nextraargs = 0;
+                                        frame.status |= cist::TAIL;
+                                        *top = func + b;
+                                        pc = 0;
+                                        if target_cl != f.cl {
+                                            f.cl = target_cl;
+                                            f.uv0 = u0;
+                                            f.uv1 = u1;
+                                            if target_proto != f.proto {
+                                                f.proto = target_proto;
+                                                cur_data = td;
+                                                code = &cur_data.proto.code[..];
+                                            }
+                                        }
+                                        if ctx.interrupt.load(Ordering::Relaxed) {
+                                            f.ci = ci;
+                                            f.base = base;
+                                            f.pc = 0;
+                                            return FastExit::Trap;
+                                        }
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+                opcode @ (op32::RETURN | op32::RETURN1 | op32::RETURN0) => {
+                    let frame_status = frames[ci].status;
+                    let is_ret1 = if opcode == op32::RETURN1 {
+                        true
+                    } else if opcode == op32::RETURN0 {
+                        false
+                    } else {
+                        let b_raw = ((i >> 16) & 0xff) as usize;
+                        if (i >> 24) != 0 || !ctx.tbc_empty || (b_raw != 1 && b_raw != 2) {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::SlowOp(i);
+                        }
+                        if (i & (1 << 15)) != 0 {
+                            match fast_close_upvals(heap, ctx.open_upvals, regs, base) {
+                                Some(true) => {}
+                                Some(false) => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Stale;
+                                }
+                                None => {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::SlowOp(i);
+                                }
+                            }
+                        }
+                        b_raw == 2
+                    };
+                    if frame_status & cist::FRESH != 0 || !ctx.cont_empty {
+                        f.ci = ci;
+                        f.base = base;
+                        f.pc = pc;
+                        return FastExit::SlowOp(i);
+                    }
+                    let func = frames[ci].func;
+                    let nres = frames[ci].nresults;
+                    frames.truncate(ci);
+                    if is_ret1 {
+                        let val = regs[((i >> 7) & 0xff) as usize];
+                        if nres == 1 {
+                            below[func] = val;
+                            *top = func + 1;
+                        } else if nres == 0 {
+                            *top = func;
+                        } else {
+                            below[func] = val;
+                            if nres < 0 {
+                                *top = func + 1;
+                            } else {
+                                let fill_n = (nres as usize) - 1;
+                                regs[..fill_n].fill(Value::Nil);
+                                *top = func + nres as usize;
+                            }
+                        }
+                    } else if nres <= 0 {
+                        *top = func;
+                    } else {
+                        below[func] = Value::Nil;
+                        let fill_n = (nres as usize) - 1;
+                        if fill_n > 0 {
+                            regs[..fill_n].fill(Value::Nil);
+                        }
+                        *top = func + nres as usize;
+                    }
+                    ci -= 1;
+                    let caller_func = frames[ci].func;
+                    let caller_pc = frames[ci].savedpc as usize;
+                    let caller_val = below[caller_func];
+                    if matches!(caller_val, Value::LuaFunction(ccl) if ccl == f.cl) {
+                        base = caller_func + 1;
+                        pc = caller_pc;
+                        continue 'window;
+                    }
+                    if let Value::LuaFunction(caller_cl) = caller_val {
+                        if let Ok(lf) = heap.get(caller_cl) {
+                            let caller_proto = lf.proto;
+                            let (u0, u1) = lf.upvals.first_two();
+                            if caller_proto == f.proto {
+                                base = caller_func + 1;
+                                pc = caller_pc;
+                                f.cl = caller_cl;
+                                f.uv0 = u0;
+                                f.uv1 = u1;
+                                continue 'window;
+                            }
+                            let pidx = caller_proto.index() as usize & PROTO_CACHE_MASK;
+                            if let Some((cp, cdata)) = &ctx.proto_cache[pidx] {
+                                if *cp == caller_proto {
+                                    base = caller_func + 1;
+                                    pc = caller_pc;
+                                    f.cl = caller_cl;
+                                    f.proto = caller_proto;
+                                    f.uv0 = u0;
+                                    f.uv1 = u1;
+                                    cur_data = cdata;
+                                    code = &cur_data.proto.code[..];
+                                    continue 'window;
+                                }
+                            }
+                        }
+                    }
+                    f.ci = ci;
+                    f.base = caller_func + 1;
+                    f.pc = caller_pc;
+                    return FastExit::ReloadFrame;
+                }
+                _ => {
+                    f.ci = ci;
+                    f.base = base;
+                    f.pc = pc;
+                    return FastExit::SlowOp(i);
+                }
+            }
+        }
+    }
+}
+
 /// The running frame, as the opcode methods need it.
 #[derive(Debug, Clone, Copy)]
-struct Frame {
+pub(super) struct Frame {
     /// The frame's index.
-    ci: usize,
+    pub(super) ci: usize,
     /// The first register.
-    base: usize,
+    pub(super) base: usize,
     /// The next instruction index (`savedpc`).
-    pc: usize,
+    pub(super) pc: usize,
     /// The running closure.
-    cl: Gc<LuaFunction>,
+    pub(super) cl: Gc<LuaFunction>,
+    /// The running prototype (cache key in `proto_cache`).
+    pub(super) proto: Gc<LuaProto>,
     /// Cached `upvals[0]` of `cl`.
-    uv0: Option<Gc<Upvalue>>,
+    pub(super) uv0: Option<Gc<Upvalue>>,
     /// Cached `upvals[1]` of `cl`.
-    uv1: Option<Gc<Upvalue>>,
+    pub(super) uv1: Option<Gc<Upvalue>>,
     /// The value of `Heap::upval_epoch` for which `uv0` and `uv1` are valid.
-    uv_epoch: u32,
+    pub(super) uv_epoch: u32,
 }

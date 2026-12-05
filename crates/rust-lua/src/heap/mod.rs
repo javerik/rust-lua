@@ -85,7 +85,7 @@ pub(crate) use gc::{GcKind, GcState, TableMode};
 use alloc::vec::Vec;
 
 use crate::number::{Number, num_eq};
-use crate::table::{Table, TableError, int_key_index};
+use crate::table::{Table, TableError, TablePool, int_key_index};
 use crate::value::{
     LuaFunction, LuaProto, LuaString, MAX_SHORT_LEN, Payload, RustFunction, StringKind, Thread,
     Upvalue, Userdata, Value, hash_bytes,
@@ -272,6 +272,65 @@ fn default_seed() -> u64 {
     FIXED_SEED
 }
 
+/// Pool of recycled [`Thread`] objects so short-lived coroutines reuse their
+/// boxed body, stack, and call-frame vectors without `malloc`/`free` churn.
+#[derive(Debug, Default)]
+struct ThreadPool {
+    threads: Vec<Thread>,
+}
+
+impl ThreadPool {
+    const MAX_POOLED: usize = 16;
+
+    #[inline]
+    fn recycle(&mut self, mut thread: Thread) {
+        if self.threads.len() < Self::MAX_POOLED
+            && !thread.stack.is_empty()
+            && thread.stack.capacity() <= 512
+            && thread.frames.capacity() <= 64
+        {
+            thread.stack.clear();
+            thread.frames.clear();
+            thread.open_upvals.clear();
+            thread.tbc.clear();
+            thread.continuations.clear();
+            thread.top = 0;
+            thread.n_ccalls = 0;
+            thread.nny = 0;
+            thread.errfunc = 0;
+            thread.status = crate::value::ThreadStatus::Ok;
+            thread.hooks = crate::value::HookState::default();
+            self.threads.push(thread);
+        }
+    }
+
+    #[inline]
+    fn alloc_thread(&mut self, f: Value, hooks: crate::value::HookState) -> Thread {
+        if let Some(mut thread) = self.threads.pop() {
+            thread.stack.resize(
+                crate::vm::BASIC_STACK_SIZE + crate::vm::stack::EXTRA_STACK,
+                Value::Nil,
+            );
+            thread.stack[1] = f;
+            thread.top = 2;
+            thread.frames.push(crate::value::CallInfo::base());
+            thread.hooks = hooks;
+            thread.refresh_extra_bytes();
+            thread
+        } else {
+            let mut thread = Thread::with_base_frame();
+            thread.stack[1] = f;
+            thread.top = 2;
+            thread.hooks = hooks;
+            thread
+        }
+    }
+
+    fn clear(&mut self) {
+        self.threads.clear();
+    }
+}
+
 /// The garbage-collected heap: one arena per object kind.
 #[derive(Debug)]
 pub(crate) struct Heap {
@@ -285,6 +344,10 @@ pub(crate) struct Heap {
     upvalues: Arena<Upvalue>,
     /// The interned short strings.
     interned: StringTable,
+    /// Recycled small table buffers to avoid `malloc`/`free` churn.
+    table_pool: TablePool,
+    /// Recycled short-lived coroutine threads.
+    thread_pool: ThreadPool,
     // Read by `seed`, which the tests and `math.random` (#12) use.
     #[allow(dead_code)]
     seed: u64,
@@ -325,6 +388,8 @@ impl Heap {
             protos: Arena::new(),
             upvalues: Arena::new(),
             interned: StringTable::default(),
+            table_pool: TablePool::default(),
+            thread_pool: ThreadPool::default(),
             seed,
             string_seed: (seed ^ (seed >> 32)) as u32,
             upval_epoch: 0,
@@ -463,9 +528,10 @@ impl Heap {
         Ok(())
     }
 
-    /// Swaps the running thread `running` (whose slot is `from`) with `to`,
-    /// moving `narg` arguments from `running` starting at `first` into `to`,
-    /// updating `top` on both threads in place.
+    /// Validates `to`'s coroutine status and stack room, then swaps `running`
+    /// (whose slot is `from`) with `to` and moves `narg` arguments starting at
+    /// `first` into `to` in a single arena lookup. Returns `Ok(None)` on
+    /// success, or `Ok(Some(err_msg))` if `to` cannot be resumed.
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn switch_thread_and_move_args(
         &mut self,
@@ -475,8 +541,24 @@ impl Heap {
         first: usize,
         narg: usize,
         max_stack: usize,
-    ) -> Result<(), StaleHandle> {
+    ) -> Result<Option<&'static str>, StaleHandle> {
         let (slot_from, slot_to) = self.threads.get2_mut(from, to)?;
+        if slot_to.top + EXTRA_STACK + narg > max_stack {
+            return Ok(Some("too many arguments to resume"));
+        }
+        match slot_to.status {
+            crate::value::ThreadStatus::Yield => {}
+            crate::value::ThreadStatus::Ok if slot_to.frames.len() > 1 => {
+                return Ok(Some("cannot resume non-suspended coroutine"));
+            }
+            crate::value::ThreadStatus::Ok if slot_to.top == 1 => {
+                return Ok(Some("cannot resume dead coroutine"));
+            }
+            crate::value::ThreadStatus::Ok => {}
+            crate::value::ThreadStatus::Error(_) => {
+                return Ok(Some("cannot resume dead coroutine"));
+            }
+        }
         let out_bytes = running.extra_bytes;
         let prev_bytes = self.running_thread_bytes;
         core::mem::swap(slot_from, running);
@@ -484,9 +566,7 @@ impl Heap {
         let in_bytes = running.extra_bytes;
         self.running_thread_bytes = in_bytes;
 
-        // Room for the arguments and the extra slots (`luaD_checkstack`);
-        // `resume` checked the limit. Cap at `max_stack + EXTRA_STACK` so
-        // `stack_size()` never exceeds `max_stack`. A later sync counts the growth.
+        // Room for the arguments and the extra slots (`luaD_checkstack`).
         let top = running.top;
         if running.stack.len() <= top + narg + EXTRA_STACK {
             let new_len = (top + narg + EXTRA_STACK + 8).min(max_stack + EXTRA_STACK);
@@ -508,12 +588,13 @@ impl Heap {
                 self.account_free(prev_bytes - out_bytes);
             }
         }
-        Ok(())
+        Ok(None)
     }
 
-    /// Swaps the running thread `running` (whose slot is `from`) with `to`,
-    /// moving `nres` results from `running` into `to`, updating `top` on both
-    /// threads in place.
+    /// Checks stack room on `to`, swaps `running` (whose slot is `from`) with
+    /// `to`, and moves `nres` results into `to` in a single arena lookup.
+    /// Returns `Ok(true)` if results moved, or `Ok(false)` if `to` lacks stack
+    /// room (in which case the switch still completed with 0 results moved).
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn switch_thread_and_move_results(
         &mut self,
@@ -523,29 +604,29 @@ impl Heap {
         nres: usize,
         keep: usize,
         max_stack: usize,
-    ) -> Result<(), StaleHandle> {
+    ) -> Result<bool, StaleHandle> {
         let (slot_from, slot_to) = self.threads.get2_mut(from, to)?;
         let co_top = running.top;
         running.top = co_top - nres + keep;
         let prev_top = slot_to.top;
-        // Room for the results, one more value and the extra slots
-        // (`luaD_checkstack`); `resume` checked the limit. Cap at
-        // `max_stack + EXTRA_STACK` so `stack_size()` never exceeds `max_stack`.
+        let overflow = prev_top + EXTRA_STACK + nres + 1 > max_stack;
         let mut grown = 0;
-        if slot_to.stack.len() <= prev_top + nres + 1 + EXTRA_STACK {
-            let old_bytes = slot_to.extra_bytes;
-            let new_len = (prev_top + nres + 1 + EXTRA_STACK + 8).min(max_stack + EXTRA_STACK);
-            slot_to.stack.resize(new_len, Value::Nil);
-            slot_to.refresh_extra_bytes();
-            grown = slot_to.extra_bytes - old_bytes;
+        if !overflow {
+            if slot_to.stack.len() <= prev_top + nres + 1 + EXTRA_STACK {
+                let old_bytes = slot_to.extra_bytes;
+                let new_len = (prev_top + nres + 1 + EXTRA_STACK + 8).min(max_stack + EXTRA_STACK);
+                slot_to.stack.resize(new_len, Value::Nil);
+                slot_to.refresh_extra_bytes();
+                grown = slot_to.extra_bytes - old_bytes;
+            }
+            if nres == 1 {
+                slot_to.stack[prev_top] = running.stack[co_top - 1];
+            } else if nres > 1 {
+                slot_to.stack[prev_top..prev_top + nres]
+                    .copy_from_slice(&running.stack[co_top - nres..co_top]);
+            }
+            slot_to.top = prev_top + nres;
         }
-        if nres == 1 {
-            slot_to.stack[prev_top] = running.stack[co_top - 1];
-        } else if nres > 1 {
-            slot_to.stack[prev_top..prev_top + nres]
-                .copy_from_slice(&running.stack[co_top - nres..co_top]);
-        }
-        slot_to.top = prev_top + nres;
 
         let out_bytes = running.extra_bytes;
         let prev_bytes = self.running_thread_bytes;
@@ -564,7 +645,7 @@ impl Heap {
         if grown != 0 {
             self.account_alloc(grown);
         }
-        Ok(())
+        Ok(!overflow)
     }
 
     /// Moves `obj` into the heap and returns its handle. The object is
@@ -574,6 +655,28 @@ impl Heap {
         self.account_alloc(object_bytes(&obj));
         let white = self.gc.current_white;
         T::arena_mut(self).insert_colored(obj, white)
+    }
+
+    /// Allocates a table with `narray` array slots and `nhash` hash capacity,
+    /// reusing pooled buffers when available.
+    #[inline]
+    pub(crate) fn alloc_table(&mut self, narray: usize, nhash: usize) -> Gc<Table> {
+        let table = self.table_pool.alloc_table(narray, nhash);
+        self.alloc(table)
+    }
+
+    /// Allocates a thread whose body is `f`, reusing a pooled thread if one
+    /// is available.
+    #[inline]
+    pub(crate) fn alloc_thread(&mut self, f: Value, hooks: crate::value::HookState) -> Gc<Thread> {
+        let thread = self.thread_pool.alloc_thread(f, hooks);
+        self.alloc(thread)
+    }
+
+    /// Drops any pooled table and thread buffers (used by full/emergency collections).
+    pub(crate) fn clear_table_pool(&mut self) {
+        self.table_pool.clear();
+        self.thread_pool.clear();
     }
 
     /// The object `h` names.
@@ -615,7 +718,7 @@ impl Heap {
             }
             Err(slot_idx) => slot_idx,
         };
-        let h = self.alloc(LuaString::new(bytes, hash));
+        let h = self.alloc(LuaString::new_short(bytes, hash));
         self.interned.insert_at(slot_idx, hash, h, &self.strings);
         (h, hash)
     }
@@ -630,6 +733,16 @@ impl Heap {
             return self.alloc(LuaString::new_long(bytes, self.string_seed));
         }
         self.new_short_string(bytes).0
+    }
+
+    /// Creates a Lua string from an owned `Vec<u8>`, avoiding an extra
+    /// allocation and copy when the string is long.
+    #[inline]
+    pub(crate) fn new_string_owned(&mut self, bytes: Vec<u8>) -> Gc<LuaString> {
+        if bytes.len() > MAX_SHORT_LEN {
+            return self.alloc(LuaString::new_long_owned(bytes, self.string_seed));
+        }
+        self.new_short_string(&bytes).0
     }
 
     /// Whether two strings are equal (`luaS_eqstr`): short strings by
@@ -672,6 +785,191 @@ impl Heap {
     #[cfg(test)]
     pub(crate) fn strings_for_tests(&self) -> &Arena<LuaString> {
         &self.strings
+    }
+
+    /// Fast in-place sort of `t[1..=n]` when the table has no metatable,
+    /// `n` fits in the array part, and every element is an integer, a
+    /// non-NaN number, or a string (where Lua `<` never invokes metamethods
+    /// and never errors). Returns `Ok(true)` if sorted, `Ok(false)` if the
+    /// caller should fall back to `auxsort`.
+    #[cfg(feature = "lib-table")]
+    pub(crate) fn table_sort_fast(&mut self, t: Gc<Table>, n: usize) -> Result<bool, StaleHandle> {
+        let table = self.tables.get_mut(t)?;
+        if table.metatable().is_some() || n > table.array_size() {
+            return Ok(false);
+        }
+        let slice = &mut table.array_part_mut()[..n];
+        match slice[0] {
+            Value::Integer(_) => {
+                let mut all_int = true;
+                for &v in &slice[1..] {
+                    match v {
+                        Value::Integer(_) => {}
+                        Value::Float(f) if !f.is_nan() => {
+                            all_int = false;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+                if all_int {
+                    slice.sort_unstable_by_key(|v| match *v {
+                        Value::Integer(i) => i,
+                        _ => unreachable!(),
+                    });
+                } else {
+                    slice.sort_unstable_by(|a, b| {
+                        let na = match *a {
+                            Value::Integer(i) => Number::Int(i),
+                            Value::Float(f) => Number::Float(f),
+                            _ => unreachable!(),
+                        };
+                        let nb = match *b {
+                            Value::Integer(i) => Number::Int(i),
+                            Value::Float(f) => Number::Float(f),
+                            _ => unreachable!(),
+                        };
+                        if crate::number::num_lt(na, nb) {
+                            core::cmp::Ordering::Less
+                        } else if crate::number::num_lt(nb, na) {
+                            core::cmp::Ordering::Greater
+                        } else {
+                            core::cmp::Ordering::Equal
+                        }
+                    });
+                }
+                Ok(true)
+            }
+            Value::Float(f0) if !f0.is_nan() => {
+                let mut all_float = true;
+                for &v in &slice[1..] {
+                    match v {
+                        Value::Float(f) if !f.is_nan() => {}
+                        Value::Integer(_) => {
+                            all_float = false;
+                        }
+                        _ => return Ok(false),
+                    }
+                }
+                if all_float {
+                    slice.sort_unstable_by(|a, b| {
+                        let (Value::Float(x), Value::Float(y)) = (*a, *b) else {
+                            unreachable!()
+                        };
+                        if x < y {
+                            core::cmp::Ordering::Less
+                        } else if y < x {
+                            core::cmp::Ordering::Greater
+                        } else {
+                            core::cmp::Ordering::Equal
+                        }
+                    });
+                } else {
+                    slice.sort_unstable_by(|a, b| {
+                        let na = match *a {
+                            Value::Integer(i) => Number::Int(i),
+                            Value::Float(f) => Number::Float(f),
+                            _ => unreachable!(),
+                        };
+                        let nb = match *b {
+                            Value::Integer(i) => Number::Int(i),
+                            Value::Float(f) => Number::Float(f),
+                            _ => unreachable!(),
+                        };
+                        if crate::number::num_lt(na, nb) {
+                            core::cmp::Ordering::Less
+                        } else if crate::number::num_lt(nb, na) {
+                            core::cmp::Ordering::Greater
+                        } else {
+                            core::cmp::Ordering::Equal
+                        }
+                    });
+                }
+                Ok(true)
+            }
+            Value::String(_) => {
+                let strings = &self.strings;
+                for &v in slice.iter() {
+                    let Value::String(s) = v else {
+                        return Ok(false);
+                    };
+                    if !strings.contains(s) {
+                        return Err(StaleHandle);
+                    }
+                }
+                slice.sort_unstable_by(|a, b| {
+                    let (Value::String(sa), Value::String(sb)) = (*a, *b) else {
+                        unreachable!()
+                    };
+                    if sa == sb {
+                        return core::cmp::Ordering::Equal;
+                    }
+                    let ba = strings.get(sa).map_or(&[][..], LuaString::as_bytes);
+                    let bb = strings.get(sb).map_or(&[][..], LuaString::as_bytes);
+                    ba.cmp(bb)
+                });
+                Ok(true)
+            }
+            _ => Ok(false),
+        }
+    }
+
+    /// Fast path for 2-argument `table.insert(t, v)` when `t` has no
+    /// metatable and `t[#t + 1]` fits in the array part. Returns `Ok(Some(e))`
+    /// with the target index if the table has no metatable but needs a
+    /// resize/hash insert, `Ok(None)` if already written, or `Err(None)`
+    /// (represented via enum) if the table has a metatable.
+    #[cfg(feature = "lib-table")]
+    #[inline]
+    pub(crate) fn table_insert_end_fast(
+        &mut self,
+        t: Gc<Table>,
+        v: Value,
+    ) -> Result<Option<i64>, StaleHandle> {
+        let seed = self.seed as u32;
+        let tbl = self.tables.get_mut(t)?;
+        if tbl.metatable().is_some() {
+            return Ok(Some(0)); // sentinel: has metatable, use slow path
+        }
+        let e = tbl.len(seed).wrapping_add(1);
+        if e >= 1 && (e as usize) <= tbl.array_size() {
+            let idx = (e as usize) - 1;
+            tbl.array_part_mut()[idx] = v;
+            if !v.is_nil() {
+                tbl.set_len_hint(e as u32);
+            }
+            self.barrier_back(t, v);
+            return Ok(None);
+        }
+        // No metatable, but needs array resize or hash insert at `e` (e != 0
+        // unless #t == -1 which can't happen since len >= 0, wait: len == i64::MAX
+        // wraps to i64::MIN != 0).
+        Ok(Some(e))
+    }
+
+    /// Fast path for 1-argument `table.remove(t)` when `t` has no metatable
+    /// and `#t` is in `1..=array_size`. Returns `Ok(Some(removed))` if handled,
+    /// `Ok(None)` to fall back to the general path.
+    #[cfg(feature = "lib-table")]
+    #[inline]
+    pub(crate) fn table_remove_end_fast(
+        &mut self,
+        t: Gc<Table>,
+    ) -> Result<Option<Value>, StaleHandle> {
+        let seed = self.seed as u32;
+        let tbl = self.tables.get_mut(t)?;
+        if tbl.metatable().is_some() {
+            return Ok(None);
+        }
+        let size = tbl.len(seed);
+        if size >= 1 && (size as usize) <= tbl.array_size() {
+            let idx = (size as usize) - 1;
+            let arr = tbl.array_part_mut();
+            let res = arr[idx];
+            arr[idx] = Value::Nil;
+            tbl.set_len_hint((size - 1) as u32);
+            return Ok(Some(res));
+        }
+        Ok(None)
     }
 
     /// `t[key]` without metamethods (`rawget`).
@@ -738,7 +1036,7 @@ impl Heap {
             return Ok(false);
         }
         let before = table.heap_bytes();
-        let done = table.fast_set_int_fallback(k, value, budget)?;
+        let done = table.fast_set_int_fallback(&self.strings, k, value, budget)?;
         let after = table.heap_bytes();
         if before != after {
             self.account_growth(before, after);
@@ -777,6 +1075,48 @@ impl Heap {
     /// existing non-nil field or inserts directly at an empty main position
     /// in place, and falls back to [`Table::fast_set_short_str_insert`] when
     /// `t` has no metatable.
+    /// Zero-call inline short-string table write when no GC barrier is needed:
+    /// - if the table is not black, accepts any value AND inserts into empty
+    ///   `KEY_NIL` main-position slots (fresh table constructors `{x = x, y = y}`);
+    /// - if the table is black, overwrites an existing non-nil slot when `value`
+    ///   is not collectable.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn table_set_fast_short_str_nobarrier(
+        &mut self,
+        t: Gc<Table>,
+        key: Gc<LuaString>,
+        hash: u32,
+        value: Value,
+    ) -> bool {
+        let Ok((tbl, color)) = self.tables.get_mut_with_color(t) else {
+            return false;
+        };
+        let not_black = color != Color::Black;
+        if !not_black && value.gc_ref().is_some() {
+            return false;
+        }
+        tbl.set_fast_short_str_nobarrier(key, hash, value, not_black)
+    }
+
+    /// Zero-call inline overwrite of an existing non-nil array entry with a
+    /// non-collectable value (no GC barrier or resize needed).
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn table_set_existing_array_nocoll(
+        &mut self,
+        t: Gc<Table>,
+        key: i64,
+        value: Value,
+    ) -> bool {
+        if value.gc_ref().is_some() {
+            return false;
+        }
+        self.tables
+            .get_mut(t)
+            .is_ok_and(|tbl| tbl.set_existing_array_nocoll(key, value))
+    }
+
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn table_fast_set_short_str(
         &mut self,
@@ -797,7 +1137,7 @@ impl Heap {
             return Ok(done);
         }
         let before = table.heap_bytes();
-        table.fast_set_short_str_insert(key, hash, value, budget)?;
+        table.fast_set_short_str_insert(&self.strings, key, hash, value, budget)?;
         let after = table.heap_bytes();
         if before != after {
             self.account_growth(before, after);
@@ -879,7 +1219,7 @@ impl Heap {
         let budget = self.remaining_budget();
         let table = self.tables.get_mut(t)?;
         let before = table.heap_bytes();
-        let result = table.set_int(k, value, budget);
+        let result = table.set_int(&self.strings, k, value, budget);
         let after = table.heap_bytes();
         if before != after {
             self.account_growth(before, after);
@@ -905,10 +1245,10 @@ impl Heap {
             let before = table.heap_bytes();
             let result = if last > table.array_size() {
                 table
-                    .resize_array(last, budget)
-                    .and_then(|()| table.set_list(last, values, budget))
+                    .resize_array(&self.strings, last, budget)
+                    .and_then(|()| table.set_list(&self.strings, last, values, budget))
             } else {
-                table.set_list(last, values, budget)
+                table.set_list(&self.strings, last, values, budget)
             };
             let after = table.heap_bytes();
             ((before != after).then_some((before, after)), result)
@@ -1095,6 +1435,21 @@ impl Heap {
     /// forward barrier, and returns `None`. An open upvalue is not changed:
     /// its location (thread and stack slot) is returned for the caller to
     /// write, because the running thread lives outside the heap.
+    /// Zero-call inline write to a closed upvalue when `value` is not
+    /// collectable (no GC barrier needed).
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn upvalue_set_closed_nocoll(&mut self, uv: Gc<Upvalue>, value: Value) -> bool {
+        if value.gc_ref().is_some() {
+            return false;
+        }
+        if let Ok(Upvalue::Closed(slot)) = self.upvalues.get_mut(uv) {
+            *slot = value;
+            return true;
+        }
+        false
+    }
+
     pub(crate) fn upvalue_set(
         &mut self,
         uv: Gc<Upvalue>,
@@ -1149,7 +1504,7 @@ impl Heap {
         let budget = self.remaining_budget();
         let table = self.tables.get_mut(t)?;
         let before = table.heap_bytes();
-        let result = table.resize_array(size, budget);
+        let result = table.resize_array(&self.strings, size, budget);
         let after = table.heap_bytes();
         self.account_growth(before, after);
         result
@@ -1443,10 +1798,10 @@ mod tests {
         let s = heap.new_string(b"0123456789");
         let after_string = base + size_of::<LuaString>() + 10;
         assert_eq!(heap.total_bytes(), after_string);
-        let th = heap.alloc(Thread {
+        let th = heap.alloc(Thread::from_inner(crate::value::ThreadInner {
             stack: Vec::with_capacity(4),
-            ..Thread::default()
-        });
+            ..crate::value::ThreadInner::default()
+        }));
         let thread_bytes = size_of::<Thread>() + 4 * size_of::<Value>();
         assert_eq!(heap.total_bytes(), after_string + thread_bytes);
         heap.free(s).unwrap();
@@ -1474,7 +1829,7 @@ mod tests {
         let mut heap = Heap::default();
         let s = heap.new_string(b"x");
         let t = heap.alloc(Table::default());
-        let thread = Thread {
+        let thread = Thread::from_inner(crate::value::ThreadInner {
             stack: vec![
                 Value::Nil,
                 Value::String(s),
@@ -1483,8 +1838,8 @@ mod tests {
                 Value::Boolean(true),
             ],
             top: 5,
-            ..Thread::default()
-        };
+            ..crate::value::ThreadInner::default()
+        });
         let mut tracer = Tracer::new();
         thread.trace(&mut tracer);
         assert_eq!(tracer.pop(), Some(GcRef::Table(t)));

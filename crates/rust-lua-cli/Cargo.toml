@@ -22,7 +22,7 @@ opcode-stats = ["rust-lua/opcode-stats"]
 
 [dependencies]
 ctrlc = "3.5.2"
-rust-lua = { path = "../rust-lua", version = "2.0.0" }
+rust-lua = { path = "../rust-lua", version = "2.0.1" }
 # No default features: `with-dirs` would pull `home`, whose recent versions
 # need a newer Rust than the MSRV. The history path is computed here.
 rustyline = { version = "=15.0.0", default-features = false, features = ["with-file-history"] }

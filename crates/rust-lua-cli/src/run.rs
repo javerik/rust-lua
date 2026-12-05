@@ -20,7 +20,7 @@ use crate::repl;
 
 /// The version line printed by `-v` and by the interactive mode
 /// (`print_version`): the crate version, the Lua release it follows and
-/// the reference's copyright, `rust-lua 2.0.0 (Lua 5.5.1)  Copyright (C)
+/// the reference's copyright, `rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C)
 /// 1994-2026 Lua.org, PUC-Rio`.
 fn version_line() -> String {
     let notice = rust_lua::LUA_COPYRIGHT

@@ -22,10 +22,23 @@ impl<'a> Compiler<'a> {
     /// with [`adjustlocalvars`](Self::adjustlocalvars).
     pub(super) fn new_varkind(&mut self, name: Option<&'a [u8]>, kind: VarKind) -> CResult<u32> {
         self.check_grow(self.actvar.len() + 1, SHRT_MAX, "variable declarations")?;
+        let tag = match name {
+            Some(n) => {
+                if kind.is_global() || n == ENV {
+                    self.has_env_decl = true;
+                }
+                super::name_tag(n)
+            }
+            None => {
+                self.has_env_decl = true;
+                0
+            }
+        };
         self.actvar.push(Vardesc {
             kind,
             ridx: 0,
             pidx: 0,
+            name_tag: tag,
             name,
             k: KValue::Nil,
         });
@@ -253,30 +266,31 @@ impl<'a> Compiler<'a> {
         let fs = &self.funcs[fsi];
         let first = fs.firstlocal;
         let actvars = &self.actvar[first..first + fs.nactvar as usize];
-        let n_len = n.len();
-        let first_byte = n.first().copied();
+        let tag = super::name_tag(n);
         for (i, vd) in actvars.iter().enumerate().rev() {
             let abs = (first + i) as i32;
-            if let Some(vname) = vd.name {
-                if vname.len() == n_len && vname.first().copied() == first_byte && vname == n {
-                    if vd.kind.is_global() {
-                        *var = ExpDesc::new(ExpKind::Global(abs));
+            if vd.name_tag == tag {
+                if let Some(vname) = vd.name {
+                    if vname == n {
+                        if vd.kind.is_global() {
+                            *var = ExpDesc::new(ExpKind::Global(abs));
+                            return true;
+                        }
+                        *var = if vd.kind == VarKind::CompileTimeConst {
+                            ExpDesc::new(ExpKind::Const(abs as u32))
+                        } else if vd.kind == VarKind::VaVar {
+                            ExpDesc::new(ExpKind::VargVar {
+                                ridx: vd.ridx,
+                                vidx: i as u32,
+                            })
+                        } else {
+                            ExpDesc::new(ExpKind::Local {
+                                ridx: vd.ridx,
+                                vidx: i as u32,
+                            })
+                        };
                         return true;
                     }
-                    *var = if vd.kind == VarKind::CompileTimeConst {
-                        ExpDesc::new(ExpKind::Const(abs as u32))
-                    } else if vd.kind == VarKind::VaVar {
-                        ExpDesc::new(ExpKind::VargVar {
-                            ridx: vd.ridx,
-                            vidx: i as u32,
-                        })
-                    } else {
-                        ExpDesc::new(ExpKind::Local {
-                            ridx: vd.ridx,
-                            vidx: i as u32,
-                        })
-                    };
-                    return true;
                 }
             }
             if vd.kind.is_global() {
@@ -370,8 +384,23 @@ impl<'a> Compiler<'a> {
 
     /// Makes `var` the global `varname`: `_ENV[varname]` (`buildglobal`).
     pub(super) fn buildglobal(&mut self, varname: &'a [u8], var: &mut ExpDesc<'a>) -> CResult {
-        *var = ExpDesc::new(ExpKind::Global(-1)); // global by default
         let fsi = self.funcs.len() - 1;
+        if !self.has_env_decl {
+            if fsi == 0 {
+                *var = ExpDesc::new(ExpKind::Upval(0));
+            } else if let Some(idx) = self.funcs[fsi].env_upval {
+                *var = ExpDesc::new(ExpKind::Upval(idx));
+            } else {
+                *var = ExpDesc::new(ExpKind::Global(-1));
+                self.singlevaraux(fsi, ENV, var, true)?;
+                if let ExpKind::Upval(idx) = var.k {
+                    self.funcs[fsi].env_upval = Some(idx);
+                }
+            }
+            let mut key = ExpDesc::new(ExpKind::KStr(varname));
+            return self.indexed(var, &mut key);
+        }
+        *var = ExpDesc::new(ExpKind::Global(-1)); // global by default
         self.singlevaraux(fsi, ENV, var, true)?; // get the environment variable
         if let ExpKind::Global(_) = var.k {
             let mut msg = Vec::from(b"_ENV is global when accessing variable '".as_slice());

@@ -113,6 +113,16 @@ impl Upvals {
             Self::Heap(b) => b.len() * core::mem::size_of::<Gc<Upvalue>>(),
         }
     }
+
+    #[inline(always)]
+    pub(crate) fn first_two(&self) -> (Option<Gc<Upvalue>>, Option<Gc<Upvalue>>) {
+        match self {
+            Self::Inline0 => (None, None),
+            Self::Inline1([u0]) => (Some(*u0), None),
+            Self::Inline2([u0, u1]) => (Some(*u0), Some(*u1)),
+            Self::Heap(b) => (b.first().copied(), b.get(1).copied()),
+        }
+    }
 }
 
 impl core::ops::Deref for Upvals {
@@ -467,35 +477,35 @@ impl Trace for Userdata {
 #[allow(dead_code)]
 pub(crate) mod cist {
     /// Mask of the count of `__call` metamethods in a chain (`CIST_CCMT`).
-    pub(crate) const CCMT: u32 = 0xf;
+    pub(crate) const CCMT: u16 = 0xf;
     /// One `__call` metamethod in the count.
-    pub(crate) const CCMT_ONE: u32 = 1;
+    pub(crate) const CCMT_ONE: u16 = 1;
     /// The function is a Rust function (`CIST_C`).
-    pub(crate) const C: u32 = 1 << 4;
+    pub(crate) const C: u16 = 1 << 4;
     /// The frame started a new run of the interpreter loop (`CIST_FRESH`):
     /// returning from it returns from `execute`.
-    pub(crate) const FRESH: u32 = 1 << 5;
+    pub(crate) const FRESH: u16 = 1 << 5;
     /// The function is closing to-be-closed variables while returning
     /// (`CIST_CLSRET`, #38).
-    pub(crate) const CLSRET: u32 = 1 << 6;
+    pub(crate) const CLSRET: u16 = 1 << 6;
     /// The function has to-be-closed variables (`CIST_TBC`, #38).
-    pub(crate) const TBC: u32 = 1 << 7;
+    pub(crate) const TBC: u16 = 1 << 7;
     /// The function was called by a tail call (`CIST_TAIL`).
-    pub(crate) const TAIL: u32 = 1 << 8;
+    pub(crate) const TAIL: u16 = 1 << 8;
     /// The Rust function is running a protected call with a continuation
     /// (`CIST_YPCALL`): after a yield, an error is recovered here.
-    pub(crate) const YPCALL: u32 = 1 << 9;
+    pub(crate) const YPCALL: u16 = 1 << 9;
     /// The frame is running a finalizer call (`CIST_FIN`, #42): call
     /// errors and tracebacks name it `metamethod '__gc'`.
-    pub(crate) const FIN: u32 = 1 << 10;
+    pub(crate) const FIN: u16 = 1 << 10;
     /// The frame is running a debug hook (`CIST_HOOKED`, #15): the
     /// function the hook calls is named `hook '?'`, and `debug.getinfo`'s
     /// `r` option reports the transferred values.
-    pub(crate) const HOOKED: u32 = 1 << 11;
+    pub(crate) const HOOKED: u16 = 1 << 11;
     /// Shift of the recovered error status (`CIST_RECST`).
-    pub(crate) const RECST_SHIFT: u32 = 12;
+    pub(crate) const RECST_SHIFT: u16 = 12;
     /// Mask of the recovered error status (`CIST_RECST`).
-    pub(crate) const RECST_MASK: u32 = 0xf << RECST_SHIFT;
+    pub(crate) const RECST_MASK: u16 = 0xf << RECST_SHIFT;
 }
 
 /// The debug hook state of a thread (the hook fields of `lua_State`, #15).
@@ -601,8 +611,23 @@ pub(crate) struct Continuation {
     pub(crate) ctx: usize,
 }
 
-/// A call frame (`CallInfo`). Positions are stack indices, so they stay valid
-/// when the stack is reallocated.
+/// Continuation state stored out-of-line on [`ThreadInner`] only for frames
+/// that use `call_k`, `pcall_k`, or `yield_k` with a continuation, keeping
+/// [`CallInfo`] at 32 bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct FrameCont {
+    /// For Rust functions: the continuation (`u.c.k` and `u.c.ctx`).
+    pub(crate) k: Option<Continuation>,
+    /// For Rust functions in `pcall_k` with a continuation: the stack slot
+    /// of the called function, where the error object goes (`u2.funcidx`).
+    pub(crate) funcidx: u32,
+    /// For Rust functions in `pcall_k` with a continuation: the message
+    /// handler to restore afterwards (`u.c.old_errfunc`).
+    pub(crate) old_errfunc: u32,
+}
+
+/// A call frame (`CallInfo`, 32 bytes). Positions are stack indices, so they
+/// stay valid when the stack is reallocated.
 #[derive(Debug, Clone, Copy, Default)]
 pub(crate) struct CallInfo {
     /// The function's slot (`func`). Its arguments follow it.
@@ -610,12 +635,12 @@ pub(crate) struct CallInfo {
     /// The end of the frame's part of the stack (`top`).
     pub(crate) top: usize,
     /// For Lua functions: the index of the next instruction (`savedpc`).
-    pub(crate) savedpc: usize,
+    pub(crate) savedpc: u32,
     /// The number of results the caller wants, -1 for all (`nresults`).
-    pub(crate) nresults: i32,
+    pub(crate) nresults: i16,
     /// [`cist`] flags, the `__call` count, and the recovered error status
     /// (`callstatus`).
-    pub(crate) status: u32,
+    pub(crate) status: u16,
     /// For vararg Lua functions with hidden arguments: their number
     /// (`nextraargs`).
     pub(crate) nextraargs: u32,
@@ -623,15 +648,6 @@ pub(crate) struct CallInfo {
     /// (`u2.nres`, #38), or for a Rust function that yielded, the number of
     /// values it yielded on top of the stack (`u2.nyield`).
     pub(crate) nres: u32,
-    /// For Rust functions: the continuation (`u.c.k` and `u.c.ctx`).
-    pub(crate) k: Option<Continuation>,
-    /// For Rust functions in `pcall_k` with a continuation: the stack slot
-    /// of the called function, where the error object goes
-    /// (`u2.funcidx`).
-    pub(crate) funcidx: u32,
-    /// For Rust functions in `pcall_k` with a continuation: the message
-    /// handler to restore afterwards (`u.c.old_errfunc`).
-    pub(crate) old_errfunc: u32,
 }
 
 impl CallInfo {
@@ -643,24 +659,21 @@ impl CallInfo {
 
     /// A call frame for a Rust function.
     #[inline(always)]
-    pub(crate) fn rust(func: usize, top: usize, nresults: i32, status: u32) -> CallInfo {
+    pub(crate) fn rust(func: usize, top: usize, nresults: i32, status: u16) -> CallInfo {
         CallInfo {
             func,
             top,
             savedpc: 0,
-            nresults,
+            nresults: nresults as i16,
             status,
             nextraargs: 0,
             nres: 0,
-            k: None,
-            funcidx: 0,
-            old_errfunc: 0,
         }
     }
 
     /// A call frame for a Lua function.
     #[inline(always)]
-    pub(crate) fn lua(func: usize, top: usize, nresults: i32, status: u32) -> CallInfo {
+    pub(crate) fn lua(func: usize, top: usize, nresults: i32, status: u16) -> CallInfo {
         CallInfo::rust(func, top, nresults, status)
     }
 
@@ -673,25 +686,23 @@ impl CallInfo {
     /// The status of an error recovered after a yield (`get_recst`).
     #[inline]
     pub(crate) fn recst(&self) -> Option<Status> {
-        Status::from_u32((self.status & cist::RECST_MASK) >> cist::RECST_SHIFT)
+        Status::from_u32(u32::from(
+            (self.status & cist::RECST_MASK) >> cist::RECST_SHIFT,
+        ))
     }
 
     /// Sets the status of an error recovered after a yield (`set_recst`).
     #[inline]
     pub(crate) fn set_recst(&mut self, status: Option<Status>) {
-        let bits = status.map_or(0, |s| s as u32) << cist::RECST_SHIFT;
+        let bits = (status.map_or(0, |s| s as u16)) << cist::RECST_SHIFT;
         self.status = (self.status & !cist::RECST_MASK) | bits;
     }
 }
 
-/// A Lua thread (`lua_State`): a value stack, call frames, and the counts
-/// of nested calls.
-///
-/// The thread that is running lives in the [`State`], outside the heap; its
-/// heap object is empty while it runs. When a coroutine is resumed or
-/// returns, the threads are swapped (`vm/coroutine.rs`).
+/// The boxed body of a Lua thread (`lua_State`): a value stack, call frames,
+/// and the counts of nested calls.
 #[derive(Debug, Default)]
-pub(crate) struct Thread {
+pub(crate) struct ThreadInner {
     /// The value stack. Its length is the stack size plus `EXTRA_STACK`
     /// (the reference's `stack` up to `stack_last + EXTRA_STACK`).
     pub(crate) stack: Vec<Value>,
@@ -704,6 +715,8 @@ pub(crate) struct Thread {
     pub(crate) open_upvals: Vec<(usize, Gc<Upvalue>)>,
     /// Pending to-be-closed stack slots in increasing order (`tbclist`).
     pub(crate) tbc: Vec<usize>,
+    /// Out-of-line continuation metadata for frames using `call_k`/`pcall_k`/`yield_k`.
+    pub(crate) continuations: Vec<(usize, FrameCont)>,
     /// Nested calls through `State::call` (the low half of `nCcalls`).
     /// A resumed coroutine continues the count of the thread that resumed
     /// it.
@@ -725,6 +738,35 @@ pub(crate) struct Thread {
     pub(crate) extra_bytes: usize,
 }
 
+/// A Lua thread (`lua_State`), boxed so switching between the running thread
+/// and a coroutine in the heap swaps a single 8-byte pointer instead of
+/// copying the entire struct.
+#[derive(Debug)]
+pub(crate) struct Thread(pub(crate) Box<ThreadInner>);
+
+impl Default for Thread {
+    #[inline]
+    fn default() -> Self {
+        Self(Box::default())
+    }
+}
+
+impl core::ops::Deref for Thread {
+    type Target = ThreadInner;
+
+    #[inline(always)]
+    fn deref(&self) -> &ThreadInner {
+        &self.0
+    }
+}
+
+impl core::ops::DerefMut for Thread {
+    #[inline(always)]
+    fn deref_mut(&mut self) -> &mut ThreadInner {
+        &mut self.0
+    }
+}
+
 /// The status of a thread (`lua_State::status`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(crate) enum ThreadStatus {
@@ -738,7 +780,40 @@ pub(crate) enum ThreadStatus {
     Error(Status),
 }
 
-impl Thread {
+impl ThreadInner {
+    /// Stores continuation state for frame `ci`.
+    pub(crate) fn set_cont(&mut self, ci: usize, cont: FrameCont) {
+        for (idx, entry) in self.continuations.iter_mut().rev() {
+            if *idx == ci {
+                *entry = cont;
+                return;
+            }
+        }
+        self.continuations.push((ci, cont));
+    }
+
+    /// Reads continuation state for frame `ci` (default if none recorded).
+    #[inline]
+    pub(crate) fn get_cont(&self, ci: usize) -> FrameCont {
+        if self.continuations.is_empty() {
+            return FrameCont::default();
+        }
+        for &(idx, cont) in self.continuations.iter().rev() {
+            if idx == ci {
+                return cont;
+            }
+        }
+        FrameCont::default()
+    }
+
+    /// Removes continuation entries for frames `>= ci`.
+    #[inline]
+    pub(crate) fn clear_cont_from(&mut self, ci: usize) {
+        if !self.continuations.is_empty() {
+            self.continuations.retain(|(idx, _)| *idx < ci);
+        }
+    }
+
     /// Pushes a call frame (`next_ci`), keeping `extra_bytes` right when
     /// the frame list grows.
     #[cfg_attr(not(debug_assertions), inline(always))]
@@ -763,19 +838,6 @@ impl Thread {
             + self.frames.capacity() * core::mem::size_of::<CallInfo>()
             + self.open_upvals.capacity() * core::mem::size_of::<(usize, Gc<Upvalue>)>()
             + self.tbc.capacity() * core::mem::size_of::<usize>();
-    }
-
-    /// A thread with a stack of the initial size, holding only the base
-    /// frame (`stack_init`): a Rust frame whose function slot is the first
-    /// stack slot (`base_ci`).
-    pub(crate) fn with_base_frame() -> Thread {
-        let mut thread = Thread::with_basic_stack();
-        thread.frames.reserve(8);
-        thread.open_upvals.reserve(8);
-        thread.top = 1;
-        thread.frames.push(CallInfo::base());
-        thread.refresh_extra_bytes();
-        thread
     }
 
     /// The part of the stack that can hold live values: up to the top or
@@ -808,6 +870,26 @@ impl Thread {
     fn live_top(&self) -> usize {
         let pending = self.tbc.last().map_or(0, |slot| slot + 1);
         self.top.max(pending).min(self.stack.len())
+    }
+}
+
+impl Thread {
+    /// Wraps a [`ThreadInner`] on the heap.
+    #[inline]
+    pub(crate) fn from_inner(inner: ThreadInner) -> Thread {
+        Thread(Box::new(inner))
+    }
+
+    /// A thread with a stack of the initial size, holding only the base
+    /// frame (`stack_init`): a Rust frame whose function slot is the first
+    /// stack slot (`base_ci`).
+    pub(crate) fn with_base_frame() -> Thread {
+        let mut thread = Thread::with_basic_stack();
+        thread.frames.reserve(8);
+        thread.top = 1;
+        thread.frames.push(CallInfo::base());
+        thread.refresh_extra_bytes();
+        thread
     }
 }
 

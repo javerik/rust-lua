@@ -125,6 +125,7 @@ impl State {
                 self.heap.set_gc_kind(GcKind::GenMajor);
             }
         }
+        self.heap.clear_table_pool();
         self.thread.top = saved_top;
         self.gc_emergency = false;
     }
@@ -397,6 +398,11 @@ impl State {
     /// waiting in a resume, the metamethod names, the per-type metatables,
     /// the public userdata metatables and [`State::rust_roots`].
     fn with_roots(&mut self, f: impl FnOnce(&mut crate::heap::Heap, &Roots<'_>)) {
+        // Drop cached `Rc<ProtoData>` entries before collection so collected
+        // prototypes do not linger in the cache.
+        for slot in self.proto_cache.iter_mut() {
+            *slot = None;
+        }
         self.thread.clear_dead();
         // The running thread's stack grew outside the heap since the last
         // safe point: count it before the collector reads the heap size.
@@ -425,7 +431,12 @@ impl State {
             running: Some(&self.thread),
         };
         f(&mut self.heap, &roots);
-        self.thread.shrink_stack(self.max_lua_stack);
+        let min_stack = if self.heap.memory_limit().is_none() && self.thread.stack.len() >= 264 {
+            264
+        } else {
+            0
+        };
+        self.thread.shrink_stack_min(self.max_lua_stack, min_stack);
         // The shrink frees part of the running stack.
         self.heap.sync_running_thread(&self.thread);
     }

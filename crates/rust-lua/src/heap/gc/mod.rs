@@ -304,6 +304,7 @@ impl Heap {
         self.gc.state = GcState::SwpToBeFnz;
         self.sweep_to_be_finalized();
         self.gc.state = GcState::SwpEnd;
+        self.clear_table_pool();
         self.interned.shrink_if_sparse(&self.strings);
         self.gc.state = if self.gc.to_be_finalized.is_empty() {
             GcState::Pause
@@ -483,30 +484,38 @@ impl Heap {
         let white = self.gc.current_white;
         let mut freed_bytes = 0;
         let mut freed = 0;
-        freed += self
-            .strings
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+        let interned = &mut self.interned;
+        freed += self.strings.sweep(
+            white,
+            |h, o| {
+                freed_bytes += object_bytes(&o);
+                if o.kind() == crate::value::StringKind::Short {
+                    interned.remove(o.hash(), h);
+                }
+            },
+            |_| {},
+        );
         freed += self
             .tables
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .lua_functions
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .rust_functions
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .userdata
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .threads
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .protos
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         freed += self
             .upvalues
-            .sweep(white, |o| freed_bytes += object_bytes(o), |_| {});
+            .sweep(white, |_, o| freed_bytes += object_bytes(&o), |_| {});
         self.gc.sweep = SweepCursor::default();
         self.account_free(freed_bytes);
         freed

@@ -164,7 +164,7 @@ impl<'a> Compiler<'a> {
 
     /// Frees the registers of a finished statement (the end of
     /// `statement`).
-    fn free_statement_registers(&mut self) {
+    pub(super) fn free_statement_registers(&mut self) {
         let nvarstack = self.nvarstack();
         let fs = self.fs_mut();
         debug_assert!(
@@ -242,7 +242,7 @@ impl<'a> Compiler<'a> {
 
     /// Saves a local/upvalue used by earlier indexed targets before it is
     /// overwritten (`check_conflict`).
-    fn check_conflict(&mut self, vars: &mut [ExpDesc<'a>], v: &ExpDesc<'a>) -> CResult {
+    pub(super) fn check_conflict(&mut self, vars: &mut [ExpDesc<'a>], v: &ExpDesc<'a>) -> CResult {
         let extra = self.fs().freereg;
         let mut conflict = false;
         for lhs in vars.iter_mut().rev() {
@@ -362,7 +362,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// Patches the unsigned offset of a for-loop instruction (`fixforjump`).
-    fn fixforjump(&mut self, pc: i32, dest: i32, back: bool) -> CResult {
+    pub(super) fn fixforjump(&mut self, pc: i32, dest: i32, back: bool) -> CResult {
         let offset = if back { pc + 1 - dest } else { dest - (pc + 1) };
         if offset < 0 || offset as u32 > MAXARG_BX {
             return Err(self.sem_error(b"control structure too long"));
@@ -481,7 +481,7 @@ impl<'a> Compiler<'a> {
     }
 
     /// `breakstat`: marks the nearest loop and emits a goto to its exit.
-    fn breakstat(&mut self, line: u32) -> CResult {
+    pub(super) fn breakstat(&mut self, line: u32) -> CResult {
         let bl = self
             .fs_mut()
             .blocks

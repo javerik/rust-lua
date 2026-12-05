@@ -57,6 +57,21 @@ impl<T> Gc<T> {
     pub(crate) fn generation(self) -> u32 {
         self.raw_generation() - 1
     }
+
+    /// Raw packed representation (`(generation << 32) | index`).
+    #[inline(always)]
+    pub(crate) fn raw_bits(self) -> u64 {
+        self.bits.get()
+    }
+
+    /// Reconstructs a handle from its raw packed bits.
+    #[inline(always)]
+    pub(crate) fn from_raw_bits(bits: u64) -> Option<Self> {
+        NonZeroU64::new(bits).map(|bits| Gc {
+            bits,
+            marker: PhantomData,
+        })
+    }
 }
 
 // Manual impls: derives would require `T: Clone`, `T: PartialEq`, ...
@@ -394,6 +409,21 @@ impl<T> Arena<T> {
         Err(StaleHandle)
     }
 
+    /// The object `h` names mutably together with its GC color.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn get_mut_with_color(&mut self, h: Gc<T>) -> Result<(&mut T, Color), StaleHandle> {
+        if let Some(slot) = self.slots.get_mut(h.index() as usize) {
+            if slot.generation.get() == h.raw_generation() {
+                let color = slot.color;
+                if let Some(value) = &mut slot.value {
+                    return Ok((value, color));
+                }
+            }
+        }
+        Err(StaleHandle)
+    }
+
     /// Two distinct objects `a` and `b`, mutably.
     #[inline]
     pub(crate) fn get2_mut(&mut self, a: Gc<T>, b: Gc<T>) -> Result<(&mut T, &mut T), StaleHandle> {
@@ -497,7 +527,7 @@ impl<T> Arena<T> {
     pub(crate) fn sweep(
         &mut self,
         white: Color,
-        mut on_free: impl FnMut(&T),
+        mut on_free: impl FnMut(Gc<T>, T),
         mut on_survive: impl FnMut(&T),
     ) -> usize {
         self.sweep_step(0, usize::MAX, white, &mut on_free, &mut on_survive)
@@ -506,8 +536,8 @@ impl<T> Arena<T> {
 
     /// One bounded sweep step (`sweeplist`): visits at most `max` slots from
     /// `start`, frees the dead ones and turns the survivors white and `New`. `on_free`
-    /// sees every freed object before it is dropped, `on_survive` every
-    /// survivor. Returns where to continue and how many objects were freed.
+    /// receives every freed object by value, `on_survive` every survivor.
+    /// Returns where to continue and how many objects were freed.
     ///
     /// Slots that were empty when the sweep started are skipped: the caller
     /// passes a `start` and stops at the length it recorded, so objects
@@ -517,7 +547,7 @@ impl<T> Arena<T> {
         start: usize,
         max: usize,
         white: Color,
-        on_free: &mut impl FnMut(&T),
+        on_free: &mut impl FnMut(Gc<T>, T),
         on_survive: &mut impl FnMut(&T),
     ) -> SweepStep {
         let dead = white.other_white();
@@ -525,19 +555,21 @@ impl<T> Arena<T> {
         let mut freed = 0;
         for index in start..end {
             let slot = &mut self.slots[index];
-            let Some(value) = &slot.value else {
+            if slot.value.is_none() {
                 continue;
-            };
+            }
             if slot.color == dead {
-                on_free(value);
-                slot.value = None;
+                let h = Gc::new(index as u32, slot.generation);
+                if let Some(value) = slot.value.take() {
+                    on_free(h, value);
+                }
                 freed += 1;
                 if let Some(next) = slot.generation.checked_add(1) {
                     slot.generation = next;
                     // `insert` guarantees that every index fits in a `u32`.
                     self.free.push(index as u32);
                 }
-            } else {
+            } else if let Some(value) = &slot.value {
                 // `makewhite` and age `G_NEW`, as `sweeplist` does.
                 on_survive(value);
                 slot.color = white;
@@ -560,12 +592,12 @@ impl<T> Arena<T> {
     /// `sweep2old`): `visit` sees every live object with its handle, colour
     /// and age, may change both, and returns whether the object is dead.
     /// Dead objects are freed (their handles become stale, as in
-    /// [`remove`](Self::remove)) after `on_free` has seen them. Returns the
-    /// number of freed objects.
+    /// [`remove`](Self::remove)) and passed by value to `on_free`. Returns
+    /// the number of freed objects.
     pub(crate) fn sweep_with(
         &mut self,
         mut visit: impl FnMut(Gc<T>, &T, &mut Color, &mut Age) -> bool,
-        mut on_free: impl FnMut(&T),
+        mut on_free: impl FnMut(Gc<T>, T),
     ) -> usize {
         let mut freed = 0;
         for (index, slot) in self.slots.iter_mut().enumerate() {
@@ -577,8 +609,9 @@ impl<T> Arena<T> {
             if !visit(h, value, &mut slot.color, &mut slot.age) {
                 continue;
             }
-            on_free(value);
-            slot.value = None;
+            if let Some(value) = slot.value.take() {
+                on_free(h, value);
+            }
             freed += 1;
             if let Some(next) = slot.generation.checked_add(1) {
                 slot.generation = next;
@@ -600,7 +633,7 @@ impl<T> Arena<T> {
     pub(crate) fn sweep_young_with(
         &mut self,
         mut visit: impl FnMut(Gc<T>, &T, &mut Color, &mut Age) -> bool,
-        mut on_free: impl FnMut(&T),
+        mut on_free: impl FnMut(Gc<T>, T),
     ) -> usize {
         let mut young = core::mem::take(&mut self.young);
         let mut kept = 0;
@@ -614,8 +647,9 @@ impl<T> Arena<T> {
             };
             let h = Gc::new(index, slot.generation);
             if visit(h, value, &mut slot.color, &mut slot.age) {
-                on_free(value);
-                slot.value = None;
+                if let Some(value) = slot.value.take() {
+                    on_free(h, value);
+                }
                 slot.listed = false;
                 freed += 1;
                 if let Some(next) = slot.generation.checked_add(1) {
@@ -795,7 +829,7 @@ mod tests {
                 *age = Age::Old;
                 false
             },
-            |_| {},
+            |_, _| {},
         );
         assert!(arena.young.is_empty() && arena.young_list_is_complete());
         // A barrier that touches an old object lists it again, once.
@@ -815,7 +849,7 @@ mod tests {
                 }
                 h == c // dead
             },
-            |_| {},
+            |_, _| {},
         );
         seen.sort_unstable();
         assert_eq!((freed, seen), (1, alloc::vec![1, 3]));
@@ -828,7 +862,7 @@ mod tests {
             *age = Age::Old;
         });
         assert_eq!(visited, 1);
-        arena.sweep_young_with(|_, _, _, _| false, |_| {});
+        arena.sweep_young_with(|_, _, _, _| false, |_, _| {});
         assert!(arena.young.is_empty() && arena.young_list_is_complete());
     }
 
@@ -931,7 +965,7 @@ mod tests {
                 visited.push(v);
                 h == dead
             },
-            |v| freed.push(*v),
+            |_, v| freed.push(v),
         );
         assert_eq!(count, 1);
         assert_eq!(visited, ["dead", "live"]);
@@ -948,7 +982,7 @@ mod tests {
                 visited.push(v);
                 h == dead
             },
-            |v| freed.push(*v),
+            |_, v| freed.push(v),
         );
         assert_eq!(count, 1);
         assert_eq!(visited, ["live", "young dead"]);
@@ -977,7 +1011,7 @@ mod tests {
         let mut seen = 0;
         arena.for_each_young_mut(|_, _, _| seen += 1);
         assert_eq!(seen, 5);
-        arena.sweep_young_with(|_, _, _, _| false, |_| {});
+        arena.sweep_young_with(|_, _, _, _| false, |_, _| {});
         assert_eq!(arena.young.len(), 5);
         assert!(arena.young_list_is_complete());
         // Incremental mode: nothing gets old and many objects die; the list
@@ -997,9 +1031,9 @@ mod tests {
         // The incremental sweep step lists the survivors it makes `New`.
         let survivor = handles[7];
         arena.set_age(survivor, Age::Old).unwrap();
-        arena.sweep_young_with(|_, _, _, _| false, |_| {});
+        arena.sweep_young_with(|_, _, _, _| false, |_, _| {});
         assert!(!arena.young.contains(&survivor.index()));
-        arena.sweep_step(0, usize::MAX, Color::White0, &mut |_| {}, &mut |_| {});
+        arena.sweep_step(0, usize::MAX, Color::White0, &mut |_, _| {}, &mut |_| {});
         assert!(arena.young.contains(&survivor.index()));
         assert!(arena.young_list_is_complete());
     }

@@ -325,6 +325,22 @@ fn getmetatable(state: &mut State) -> Result<usize, LuaError> {
 /// `setmetatable(table, metatable)`: sets the metatable of a table and
 /// returns it; a protected metatable cannot change (`luaB_setmetatable`).
 fn setmetatable(state: &mut State) -> Result<usize, LuaError> {
+    // Fast path for the overwhelmingly common `setmetatable(fresh_table, mt)`:
+    // avoids separate `cur_mt` lookup, `argexpected`, and extra `push` check.
+    if state.arg_count() >= 2 {
+        if let (Value::Table(table), Value::Table(mt)) = (state.arg(1), state.arg(2)) {
+            let has_cur = state.heap.get(table)?.metatable().is_some();
+            if !has_cur {
+                state.heap.set_metatable_table(table, Some(mt))?;
+                state.heap.check_finalizer(GcRef::Table(table), Some(mt));
+                let th = &mut *state.thread;
+                let top = th.top;
+                th.stack[top] = Value::Table(table);
+                th.top = top + 1;
+                return Ok(1);
+            }
+        }
+    }
     let table = state.check_table(1)?;
     let mt = state.arg(2);
     state.argexpected(

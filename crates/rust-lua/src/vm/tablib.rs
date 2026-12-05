@@ -153,9 +153,27 @@ fn create(state: &mut State) -> Result<usize, LuaError> {
 /// (by default at the end), moving the elements from there up.
 fn insert(state: &mut State) -> Result<usize, LuaError> {
     let t = state.arg(1);
+    let argc = state.arg_count();
+    if argc == 2 {
+        if let Value::Table(h) = t {
+            let v = state.thread.stack[state.thread.top - 1];
+            match state.heap.table_insert_end_fast(h, v)? {
+                None => {
+                    state.thread.top -= 1;
+                    return Ok(0);
+                }
+                Some(0) => {} // has metatable, fall through
+                Some(e) => {
+                    state.table_set_int(h, e, v)?;
+                    state.thread.top -= 1;
+                    return Ok(0);
+                }
+            }
+        }
+    }
     // The first empty element.
     let e = aux_getn(state, 1, TAB_RW)?.wrapping_add(1);
-    let pos = match state.arg_count() {
+    let pos = match argc {
         2 => e,
         3 => {
             let pos = state.check_integer(2)?;
@@ -183,6 +201,14 @@ fn insert(state: &mut State) -> Result<usize, LuaError> {
 /// default the last element), moving the elements after it down.
 fn remove(state: &mut State) -> Result<usize, LuaError> {
     let t = state.arg(1);
+    if state.arg_count() <= 1 || state.arg(2).is_nil() {
+        if let Value::Table(h) = t {
+            if let Some(res) = state.heap.table_remove_end_fast(h)? {
+                state.push(res)?;
+                return Ok(1);
+            }
+        }
+    }
     let size = aux_getn(state, 1, TAB_RW)?;
     let mut pos = state.opt_integer(2, size)?;
     // A given `pos` must be in [1, size + 1].
@@ -301,7 +327,7 @@ fn concat(state: &mut State) -> Result<usize, LuaError> {
         addfield(state, &mut buf, i)?;
     }
     state.check_memory(core::mem::size_of::<LuaString>().saturating_add(buf.len()))?;
-    let result = state.string_value(&buf);
+    let result = state.string_value_owned(buf);
     state.push(result)?;
     Ok(1)
 }
@@ -570,10 +596,18 @@ fn sort(state: &mut State) -> Result<usize, LuaError> {
             state.push(Value::Nil)?;
         }
         state.check_stack(8)?;
-        if let Some(ci) = state.thread.frames.last_mut() {
-            ci.top = ci.top.max(state.thread.top + 8);
+        let th = &mut *state.thread;
+        if let Some(ci) = th.frames.last_mut() {
+            ci.top = ci.top.max(th.top + 8);
         }
         let t = state.arg(1);
+        if comp.is_nil() {
+            if let Value::Table(h) = t {
+                if state.heap.table_sort_fast(h, n as usize)? {
+                    return Ok(0);
+                }
+            }
+        }
         auxsort(state, t, comp, 1, n as u32, 0)?;
     }
     Ok(0)

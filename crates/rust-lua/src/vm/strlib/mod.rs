@@ -109,37 +109,78 @@ fn createmetatable(state: &mut State, lib: Gc<Table>) {
 
 /// `string.len(s)` (`str_len`): the length of `s` in bytes.
 fn len(state: &mut State) -> Result<usize, LuaError> {
-    let s = state.check_string(1)?;
-    state.push(Value::Integer(s.len() as i64))?;
+    let n = if let Value::String(h) = state.arg(1) {
+        state.heap.get(h)?.len()
+    } else {
+        state.check_string(1)?.len()
+    };
+    state.push(Value::Integer(n as i64))?;
     Ok(1)
 }
 
 /// `string.lower(s)` (`str_lower`): ASCII only, like the C locale.
 fn lower(state: &mut State) -> Result<usize, LuaError> {
-    let s = state.check_string(1)?;
-    state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
-    let lowered: Vec<u8> = s.iter().map(|b| b.to_ascii_lowercase()).collect();
-    let lowered = state.string_value(&lowered);
+    let lowered: Vec<u8> = if let Value::String(h) = state.arg(1) {
+        let len = state.heap.get(h)?.len();
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(len))?;
+        state
+            .heap
+            .get(h)?
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_lowercase)
+            .collect()
+    } else {
+        let s = state.check_string(1)?;
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
+        s.iter().map(u8::to_ascii_lowercase).collect()
+    };
+    let lowered = state.string_value_owned(lowered);
     state.push(lowered)?;
     Ok(1)
 }
 
 /// `string.upper(s)` (`str_upper`): ASCII only, like the C locale.
 fn upper(state: &mut State) -> Result<usize, LuaError> {
-    let s = state.check_string(1)?;
-    state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
-    let raised: Vec<u8> = s.iter().map(|b| b.to_ascii_uppercase()).collect();
-    let raised = state.string_value(&raised);
+    let raised: Vec<u8> = if let Value::String(h) = state.arg(1) {
+        let len = state.heap.get(h)?.len();
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(len))?;
+        state
+            .heap
+            .get(h)?
+            .as_bytes()
+            .iter()
+            .map(u8::to_ascii_uppercase)
+            .collect()
+    } else {
+        let s = state.check_string(1)?;
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
+        s.iter().map(u8::to_ascii_uppercase).collect()
+    };
+    let raised = state.string_value_owned(raised);
     state.push(raised)?;
     Ok(1)
 }
 
 /// `string.reverse(s)` (`str_reverse`): the bytes of `s` in reverse order.
 fn reverse(state: &mut State) -> Result<usize, LuaError> {
-    let s = state.check_string(1)?;
-    state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
-    let reversed: Vec<u8> = s.iter().rev().copied().collect();
-    let reversed = state.string_value(&reversed);
+    let reversed: Vec<u8> = if let Value::String(h) = state.arg(1) {
+        let len = state.heap.get(h)?.len();
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(len))?;
+        state
+            .heap
+            .get(h)?
+            .as_bytes()
+            .iter()
+            .rev()
+            .copied()
+            .collect()
+    } else {
+        let s = state.check_string(1)?;
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(s.len()))?;
+        s.iter().rev().copied().collect()
+    };
+    let reversed = state.string_value_owned(reversed);
     state.push(reversed)?;
     Ok(1)
 }
@@ -148,6 +189,25 @@ fn reverse(state: &mut State) -> Result<usize, LuaError> {
 /// both counting from 1 and negative from the end; out-of-range positions
 /// clip.
 fn sub(state: &mut State) -> Result<usize, LuaError> {
+    if let Value::String(h) = state.arg(1) {
+        let slen = state.heap.get(h)?.len();
+        let start = posrelat(state.check_integer(2)?, slen);
+        let end = getendpos(state, 3, -1, slen)?;
+        let out_len = if start <= end { end - (start - 1) } else { 0 };
+        state.check_memory(core::mem::size_of::<LuaString>().saturating_add(out_len))?;
+        let val = if out_len == 0 {
+            state.string_value(b"")
+        } else if out_len <= crate::value::MAX_SHORT_LEN {
+            let mut buf = [0u8; crate::value::MAX_SHORT_LEN];
+            buf[..out_len].copy_from_slice(&state.heap.get(h)?.as_bytes()[start - 1..end]);
+            state.string_value(&buf[..out_len])
+        } else {
+            let owned = state.heap.get(h)?.as_bytes()[start - 1..end].to_vec();
+            state.string_value_owned(owned)
+        };
+        state.push(val)?;
+        return Ok(1);
+    }
     let s = state.check_string(1)?;
     let start = posrelat(state.check_integer(2)?, s.len());
     let end = getendpos(state, 3, -1, s.len())?;
@@ -199,7 +259,7 @@ fn rep(state: &mut State) -> Result<usize, LuaError> {
         buf.extend_from_slice(&sep);
     }
     buf.extend_from_slice(&s);
-    let result = state.string_value(&buf);
+    let result = state.string_value_owned(buf);
     state.push(result)?;
     Ok(1)
 }
@@ -235,6 +295,19 @@ fn byte(state: &mut State) -> Result<usize, LuaError> {
 fn char(state: &mut State) -> Result<usize, LuaError> {
     let n = state.arg_count();
     state.check_memory(core::mem::size_of::<LuaString>().saturating_add(n))?;
+    if n <= crate::value::MAX_SHORT_LEN {
+        let mut buf = [0u8; crate::value::MAX_SHORT_LEN];
+        for arg in 1..=n {
+            let c = state.check_integer(arg)?;
+            if (c as u64) > u8::MAX as u64 {
+                return Err(state.arg_error(arg, b"value out of range"));
+            }
+            buf[arg - 1] = c as u8;
+        }
+        let result = state.string_value(&buf[..n]);
+        state.push(result)?;
+        return Ok(1);
+    }
     let mut buf = Vec::with_capacity(n);
     for arg in 1..=n {
         let c = state.check_integer(arg)?;
@@ -244,7 +317,7 @@ fn char(state: &mut State) -> Result<usize, LuaError> {
         }
         buf.push(c as u8);
     }
-    let result = state.string_value(&buf);
+    let result = state.string_value_owned(buf);
     state.push(result)?;
     Ok(1)
 }

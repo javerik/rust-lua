@@ -7,6 +7,51 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [2.0.1] - 2026-12-05
+
+A performance release: rust-lua 2.0.1 runs the `bench/` workloads 32% faster than 2.0.0 on the
+geometric mean, reaching **0.97x** the time of the reference Lua 5.5.1 (down from 1.42x in 2.0.0)
+while remaining 100% safe, `#![no_std]`-compatible Rust (`unsafe_code = "forbid"`). Behaviour and
+the public API are unchanged: the official Lua 5.5.1 test suite passes and every workload prints the
+same output.
+
+### Speed comparison
+
+Median wall-clock time of 5 runs after 1 warm-up run (`cargo xtask bench --runs 5 --warmup 1`,
+`bench/*.lua`, x86_64 Linux; Lua 5.5.1 is the distribution's `lua5.5`, release builds). Lower is
+better.
+
+| Workload | Lua 5.5.1 | rust-lua 2.0.0 | rust-lua 2.0.1 | 2.0.0 / Lua | 2.0.1 / Lua |
+|---|---:|---:|---:|---:|---:|
+| `binarytrees` | 1.158 s | 1.303 s | 1.129 s | 1.22x | 0.98x |
+| `closures` | 0.396 s | 0.566 s | 0.546 s | 1.48x | 1.38x |
+| `compile` | 0.656 s | 1.080 s | 0.571 s | 1.72x | 0.87x |
+| `coroutines` | 0.646 s | 0.929 s | 0.773 s | 1.56x | 1.20x |
+| `fib` | 0.736 s | 0.980 s | 0.804 s | 1.44x | 1.09x |
+| `gc` | 0.948 s | 1.253 s | 0.559 s | 1.32x | 0.59x |
+| `loops` | 1.647 s | 1.903 s | 1.297 s | 1.15x | 0.79x |
+| `methods` | 0.803 s | 1.120 s | 0.962 s | 1.39x | 1.20x |
+| `nbody` | 1.235 s | 2.050 s | 1.299 s | 1.67x | 1.05x |
+| `spectralnorm` | 1.211 s | 2.127 s | 1.612 s | 1.74x | 1.33x |
+| `strings` | 0.674 s | 0.775 s | 0.502 s | 1.14x | 0.74x |
+| `tables` | 0.478 s | 0.654 s | 0.387 s | 1.37x | 0.81x |
+| **Geometric mean** | | | | **1.42x** | **0.97x** |
+
+### Changed
+
+- Direct-threaded tail-call VM dispatch in release builds (`vm/threaded.rs`) with a 128-entry
+  handler table, split `FastState`/`FastVm` layout, cold slow-path splitting, inline
+  table/upvalue/tailcall fast paths, and an owned prototype cache on `State`.
+- Zero-AST single-pass direct compiler for runtime chunk loading (`compile/direct.rs`) with
+  zero-allocation `RawToken` lexing and owned-string constant caching, cutting `compile` from 1.72x
+  to 0.87x while keeping bytecode listings byte-for-byte identical to `luac5.5`.
+- Compact runtime layouts and object pooling: contiguous collectable `Value` tags, 32-byte
+  `CallInfo`, boxed `ThreadInner` + `ThreadPool`, 32-byte `Node` / 56-byte `Table` + `TablePool`,
+  inline short `LuaString`, and a tombstone-free `StringTable`.
+- Fast paths for `table.sort`/`insert`/`remove`, `string.format`/`gsub`/patterns/concatenation,
+  coroutine resume/yield switching, Rust function calls, `setmetatable`, `math.sqrt`, and retaining
+  the active stack window across GC cycles.
+
 ## [2.0.0] - 2026-12-03
 
 ### Added
@@ -215,7 +260,8 @@ reference"); most notably, C modules cannot be loaded.
 - Recursive `__tostring` calls through `string.format` stay within the 2 MiB Rust stack on the Rust 1.85 MSRV as well as stable: the non-re-entrant `luaL_tolstring` fallback no longer keeps its formatting temporaries alive across metamethod calls. Regression coverage includes bare/modified `%s` and `%q` in all collector modes (#48)
 - The pinned Lua 5.5 test suite, `cargo-nextest` and `cargo-llvm-cov` archives are cached in `.cache/` (outside `target/`, which CI only keeps for successful jobs) and GitLab CI saves that directory with `when: always`, so `lua-tests` no longer downloads the suite from `www.lua.org` on every pipeline. Downloads use a short connect timeout and a cached archive with a matching SHA-256 is reused; `--cache-dir` and `XTASK_CACHE_DIR` change the location (#53)
 
-[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.0...master
+[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.1...master
+[2.0.1]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.0...v2.0.1
 [2.0.0]: https://git.javerik.dev/opensource/rust-lua/-/compare/v1.0.1...v2.0.0
 [1.0.1]: https://git.javerik.dev/opensource/rust-lua/-/compare/1.0.0...v1.0.1
 [1.0.0]: https://git.javerik.dev/opensource/rust-lua/-/tags/1.0.0

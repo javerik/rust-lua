@@ -97,7 +97,7 @@ impl State {
             return None;
         };
         let data = &self.heap.get(f).ok()?.data;
-        let pc = frame.savedpc.checked_sub(1)?; // `currentpc`
+        let pc = frame.savedpc.checked_sub(1)? as usize; // `currentpc`
         data.proto.line(pc)
     }
 
@@ -416,7 +416,7 @@ impl State {
             line_defined,
             name: self.func_name(th, ci),
             is_tail_call: frame.status & cist::TAIL != 0,
-            extra_args: frame.status & cist::CCMT,
+            extra_args: u32::from(frame.status & cist::CCMT),
             func,
         }
     }
@@ -583,8 +583,8 @@ pub(crate) fn level_frame(th: &Thread, level: usize) -> Option<usize> {
 
 /// The index of the running instruction from a frame's `savedpc`
 /// (`currentpc`).
-pub(crate) fn current_pc(savedpc: usize) -> usize {
-    savedpc.saturating_sub(1)
+pub(crate) fn current_pc(savedpc: u32) -> usize {
+    savedpc.saturating_sub(1) as usize
 }
 
 /// ` (<kind> '<name>')`, or nothing without a name (`formatvarinfo`).

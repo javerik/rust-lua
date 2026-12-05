@@ -636,8 +636,15 @@ impl State {
     }
 
     /// A string value for `s`.
+    #[inline]
     pub(crate) fn string_value(&mut self, s: &[u8]) -> Value {
         Value::String(self.heap.new_string(s))
+    }
+
+    /// A string value taking ownership of `s` (avoids copying long strings).
+    #[inline]
+    pub(crate) fn string_value_owned(&mut self, s: Vec<u8>) -> Value {
+        Value::String(self.heap.new_string_owned(s))
     }
 
     /// The bytes of the string `s`, or the stale message.

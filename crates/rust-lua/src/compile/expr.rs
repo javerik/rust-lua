@@ -191,7 +191,7 @@ impl<'a> Compiler<'a> {
     /// The most values a constructor keeps in registers before it stores
     /// them with `OP_SETLIST`, depending on the free registers
     /// (`maxtostore`).
-    fn maxtostore(&self) -> u32 {
+    pub(super) fn maxtostore(&self) -> u32 {
         let numfreeregs = MAX_FSTACK - self.fs().freereg;
         if numfreeregs >= 160 {
             numfreeregs / 5 // "lots" of registers: use up to 1/5 of them
@@ -282,7 +282,7 @@ impl<'a> Compiler<'a> {
 
     /// Puts the pending list item into its register, and stores the pending
     /// items when there are enough of them (`closelistfield`).
-    fn closelistfield(&mut self, cc: &mut ConsControl<'a>) -> CResult {
+    pub(super) fn closelistfield(&mut self, cc: &mut ConsControl<'a>) -> CResult {
         debug_assert!(cc.tostore > 0);
         self.exp2nextreg(&mut cc.v)?;
         cc.v.k = ExpKind::Void;
@@ -296,7 +296,7 @@ impl<'a> Compiler<'a> {
 
     /// Stores the remaining list items; a call or `...` as the last item
     /// stores all its values (`lastlistfield`).
-    fn lastlistfield(&mut self, cc: &mut ConsControl<'a>) -> CResult {
+    pub(super) fn lastlistfield(&mut self, cc: &mut ConsControl<'a>) -> CResult {
         if cc.tostore == 0 {
             return Ok(());
         }
@@ -369,7 +369,7 @@ impl<'a> Compiler<'a> {
     /// and puts the closure into the parent's next register
     /// (`codeclosure`). The function is a nested prototype of the parent with
     /// the index of the parent's current number of nested prototypes.
-    fn codeclosure(&mut self, v: &mut ExpDesc<'a>) -> CResult {
+    pub(super) fn codeclosure(&mut self, v: &mut ExpDesc<'a>) -> CResult {
         let child = self.funcs.pop().expect("no function to close");
         let np = self.fs().f.protos.len() as u32;
         *v = ExpDesc::new(ExpKind::Reloc(self.code_abx(OpCode::Closure, 0, np)));
@@ -380,24 +380,24 @@ impl<'a> Compiler<'a> {
 }
 
 /// The state of a table constructor (`ConsControl`).
-struct ConsControl<'a> {
+pub(super) struct ConsControl<'a> {
     /// The last list item read (`v`).
-    v: ExpDesc<'a>,
+    pub(super) v: ExpDesc<'a>,
     /// The register of the table (`t->u.info`).
-    treg: u32,
+    pub(super) treg: u32,
     /// The number of record fields (`nh`).
-    nh: u32,
+    pub(super) nh: u32,
     /// The number of list items already stored (`na`).
-    na: u32,
+    pub(super) na: u32,
     /// The number of list items waiting to be stored (`tostore`).
-    tostore: u32,
+    pub(super) tostore: u32,
     /// The most list items that may wait (`maxtostore`).
-    maxtostore: u32,
+    pub(super) maxtostore: u32,
 }
 
 /// The most items a constructor may have (`MAX_CNST`): `INT_MAX/2`, which
 /// keeps the counters, the `extra` operands of `OP_NEWTABLE` and
 /// `OP_SETLIST`, and the multiple results of the last item from
 /// overflowing.
-const MAX_CNST: u32 = (i32::MAX / 2) as u32;
+pub(super) const MAX_CNST: u32 = (i32::MAX / 2) as u32;
 const _: () = assert!(MAX_CNST / (MAXARG_VC + 1) <= MAXARG_AX);

@@ -121,52 +121,6 @@ pub enum Token {
 }
 
 impl Token {
-    /// Returns the reserved word spelled `name`, including `global`.
-    #[inline]
-    pub(crate) fn keyword(name: &[u8]) -> Option<Token> {
-        Some(match name.len() {
-            2 => match name {
-                b"do" => Token::Do,
-                b"if" => Token::If,
-                b"in" => Token::In,
-                b"or" => Token::Or,
-                _ => return None,
-            },
-            3 => match name {
-                b"and" => Token::And,
-                b"end" => Token::End,
-                b"for" => Token::For,
-                b"nil" => Token::Nil,
-                b"not" => Token::Not,
-                _ => return None,
-            },
-            4 => match name {
-                b"else" => Token::Else,
-                b"goto" => Token::Goto,
-                b"then" => Token::Then,
-                b"true" => Token::True,
-                _ => return None,
-            },
-            5 => match name {
-                b"break" => Token::Break,
-                b"false" => Token::False,
-                b"local" => Token::Local,
-                b"until" => Token::Until,
-                b"while" => Token::While,
-                _ => return None,
-            },
-            6 => match name {
-                b"elseif" => Token::Elseif,
-                b"global" => Token::Global,
-                b"repeat" => Token::Repeat,
-                b"return" => Token::Return,
-                _ => return None,
-            },
-            8 if name == b"function" => Token::Function,
-            _ => return None,
-        })
-    }
-
     /// The fixed spelling of a reserved word or symbol, or `None` for
     /// [`Other`](Token::Other), [`Eof`](Token::Eof), numerals, names and strings.
     pub fn spelling(&self) -> Option<&'static str> {
@@ -277,4 +231,205 @@ pub(crate) fn push_decimal(out: &mut Vec<u8>, mut n: u32) {
         }
     }
     out.extend(digits[..len].iter().rev());
+}
+
+/// Zero-allocation borrowed token produced by [`super::Lexer::next_raw_token`].
+///
+/// Identifiers and unescaped short strings borrow directly from the source
+/// slice. Escaped short strings and long strings store their delimiter trim
+/// width in [`RawToken::StrOwned`] and keep their decoded bytes in the lexer's
+/// scratch buffer until the next lexer call.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(crate) enum RawToken<'a> {
+    And,
+    Break,
+    Do,
+    Else,
+    Elseif,
+    End,
+    False,
+    For,
+    Function,
+    Global,
+    Goto,
+    If,
+    In,
+    Local,
+    Nil,
+    Not,
+    Or,
+    Repeat,
+    Return,
+    Then,
+    True,
+    Until,
+    While,
+    IDiv,
+    Concat,
+    Dots,
+    Eq,
+    Ge,
+    Le,
+    Ne,
+    Shl,
+    Shr,
+    DbColon,
+    Plus,
+    Minus,
+    Star,
+    Slash,
+    Percent,
+    Caret,
+    Hash,
+    Amp,
+    Tilde,
+    Pipe,
+    Lt,
+    Gt,
+    Assign,
+    LParen,
+    RParen,
+    LBrace,
+    RBrace,
+    LBracket,
+    RBracket,
+    Semi,
+    Colon,
+    Comma,
+    Dot,
+    Other(u8),
+    Eof,
+    Float(f64),
+    Int(i64),
+    Name(&'a [u8]),
+    StrBorrowed(&'a [u8]),
+    /// Decoded string stored in `Lexer::buf[trim..buf.len() - trim]`.
+    StrOwned(usize),
+}
+
+impl<'a> RawToken<'a> {
+    #[inline]
+    pub(crate) fn keyword(name: &[u8]) -> Option<RawToken<'a>> {
+        Some(match name.len() {
+            2 => match name {
+                b"do" => RawToken::Do,
+                b"if" => RawToken::If,
+                b"in" => RawToken::In,
+                b"or" => RawToken::Or,
+                _ => return None,
+            },
+            3 => match name {
+                b"and" => RawToken::And,
+                b"end" => RawToken::End,
+                b"for" => RawToken::For,
+                b"nil" => RawToken::Nil,
+                b"not" => RawToken::Not,
+                _ => return None,
+            },
+            4 => match name {
+                b"else" => RawToken::Else,
+                b"goto" => RawToken::Goto,
+                b"then" => RawToken::Then,
+                b"true" => RawToken::True,
+                _ => return None,
+            },
+            5 => match name {
+                b"break" => RawToken::Break,
+                b"false" => RawToken::False,
+                b"local" => RawToken::Local,
+                b"until" => RawToken::Until,
+                b"while" => RawToken::While,
+                _ => return None,
+            },
+            6 => match name {
+                b"elseif" => RawToken::Elseif,
+                b"global" => RawToken::Global,
+                b"repeat" => RawToken::Repeat,
+                b"return" => RawToken::Return,
+                _ => return None,
+            },
+            8 if name == b"function" => RawToken::Function,
+            _ => return None,
+        })
+    }
+
+    /// Converts to an owned [`Token`], using `decoded` for [`RawToken::StrOwned`].
+    #[inline]
+    pub(crate) fn into_token(self, buf: &[u8]) -> Token {
+        match self {
+            RawToken::And => Token::And,
+            RawToken::Break => Token::Break,
+            RawToken::Do => Token::Do,
+            RawToken::Else => Token::Else,
+            RawToken::Elseif => Token::Elseif,
+            RawToken::End => Token::End,
+            RawToken::False => Token::False,
+            RawToken::For => Token::For,
+            RawToken::Function => Token::Function,
+            RawToken::Global => Token::Global,
+            RawToken::Goto => Token::Goto,
+            RawToken::If => Token::If,
+            RawToken::In => Token::In,
+            RawToken::Local => Token::Local,
+            RawToken::Nil => Token::Nil,
+            RawToken::Not => Token::Not,
+            RawToken::Or => Token::Or,
+            RawToken::Repeat => Token::Repeat,
+            RawToken::Return => Token::Return,
+            RawToken::Then => Token::Then,
+            RawToken::True => Token::True,
+            RawToken::Until => Token::Until,
+            RawToken::While => Token::While,
+            RawToken::IDiv => Token::IDiv,
+            RawToken::Concat => Token::Concat,
+            RawToken::Dots => Token::Dots,
+            RawToken::Eq => Token::Eq,
+            RawToken::Ge => Token::Ge,
+            RawToken::Le => Token::Le,
+            RawToken::Ne => Token::Ne,
+            RawToken::Shl => Token::Shl,
+            RawToken::Shr => Token::Shr,
+            RawToken::DbColon => Token::DbColon,
+            RawToken::Plus => Token::Plus,
+            RawToken::Minus => Token::Minus,
+            RawToken::Star => Token::Star,
+            RawToken::Slash => Token::Slash,
+            RawToken::Percent => Token::Percent,
+            RawToken::Caret => Token::Caret,
+            RawToken::Hash => Token::Hash,
+            RawToken::Amp => Token::Amp,
+            RawToken::Tilde => Token::Tilde,
+            RawToken::Pipe => Token::Pipe,
+            RawToken::Lt => Token::Lt,
+            RawToken::Gt => Token::Gt,
+            RawToken::Assign => Token::Assign,
+            RawToken::LParen => Token::LParen,
+            RawToken::RParen => Token::RParen,
+            RawToken::LBrace => Token::LBrace,
+            RawToken::RBrace => Token::RBrace,
+            RawToken::LBracket => Token::LBracket,
+            RawToken::RBracket => Token::RBracket,
+            RawToken::Semi => Token::Semi,
+            RawToken::Colon => Token::Colon,
+            RawToken::Comma => Token::Comma,
+            RawToken::Dot => Token::Dot,
+            RawToken::Other(c) => Token::Other(c),
+            RawToken::Eof => Token::Eof,
+            RawToken::Float(f) => Token::Float(f),
+            RawToken::Int(i) => Token::Int(i),
+            RawToken::Name(s) => Token::Name(s.to_vec()),
+            RawToken::StrBorrowed(s) => Token::String(s.to_vec()),
+            RawToken::StrOwned(trim) => Token::String(buf[trim..buf.len() - trim].to_vec()),
+        }
+    }
+
+    /// Describes the token kind for error messages (`luaX_token2str`).
+    #[cold]
+    pub(crate) fn describe(self) -> Vec<u8> {
+        match self {
+            RawToken::Name(_) => b"<name>".to_vec(),
+            RawToken::StrBorrowed(_) | RawToken::StrOwned(_) => b"<string>".to_vec(),
+            other => other.into_token(&[]).describe(),
+        }
+    }
 }

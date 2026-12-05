@@ -34,6 +34,7 @@
 #[cfg(test)]
 mod tests;
 
+use alloc::boxed::Box;
 use alloc::vec;
 use alloc::vec::Vec;
 use core::cell::Cell;
@@ -101,35 +102,183 @@ impl From<StaleHandle> for TableError {
     }
 }
 
-/// A node of the hash part.
+const KEY_NIL: u8 = 0;
+const KEY_BOOL: u8 = 1;
+const KEY_INT: u8 = 2;
+const KEY_FLOAT: u8 = 3;
+const KEY_LIGHT_UD: u8 = 4;
+const KEY_STR: u8 = 5;
+const KEY_TABLE: u8 = 6;
+const KEY_LUA_FN: u8 = 7;
+const KEY_RUST_FN: u8 = 8;
+const KEY_UD: u8 = 9;
+const KEY_THREAD: u8 = 10;
+
+/// Packs a [`Value`] into a compact `(tag, payload)` key pair for [`Node`].
+#[inline(always)]
+fn pack_key(key: Value) -> (u8, u64) {
+    match key {
+        Value::Nil => (KEY_NIL, 0),
+        Value::Boolean(b) => (KEY_BOOL, u64::from(b)),
+        Value::Integer(i) => (KEY_INT, i as u64),
+        Value::Float(f) => (KEY_FLOAT, f.to_bits()),
+        Value::LightUserdata(p) => (KEY_LIGHT_UD, p),
+        Value::String(h) => (KEY_STR, h.raw_bits()),
+        Value::Table(h) => (KEY_TABLE, h.raw_bits()),
+        Value::LuaFunction(h) => (KEY_LUA_FN, h.raw_bits()),
+        Value::RustFunction(h) => (KEY_RUST_FN, h.raw_bits()),
+        Value::Userdata(h) => (KEY_UD, h.raw_bits()),
+        Value::Thread(h) => (KEY_THREAD, h.raw_bits()),
+    }
+}
+
+/// Unpacks a `(tag, payload)` pair back into a [`Value`].
+#[inline(always)]
+fn unpack_key(tag: u8, val: u64) -> Value {
+    match tag {
+        KEY_NIL => Value::Nil,
+        KEY_BOOL => Value::Boolean(val != 0),
+        KEY_INT => Value::Integer(val as i64),
+        KEY_FLOAT => Value::Float(f64::from_bits(val)),
+        KEY_LIGHT_UD => Value::LightUserdata(val),
+        KEY_STR => Gc::from_raw_bits(val).map_or(Value::Nil, Value::String),
+        KEY_TABLE => Gc::from_raw_bits(val).map_or(Value::Nil, Value::Table),
+        KEY_LUA_FN => Gc::from_raw_bits(val).map_or(Value::Nil, Value::LuaFunction),
+        KEY_RUST_FN => Gc::from_raw_bits(val).map_or(Value::Nil, Value::RustFunction),
+        KEY_UD => Gc::from_raw_bits(val).map_or(Value::Nil, Value::Userdata),
+        KEY_THREAD => Gc::from_raw_bits(val).map_or(Value::Nil, Value::Thread),
+        _ => Value::Nil,
+    }
+}
+
+/// A node of the hash part (32 bytes, power-of-two stride, 2 per cache line).
 #[derive(Debug, Clone, Copy)]
 struct Node {
-    /// `Nil` for a node that has never been used (free).
-    key: Value,
     /// `Nil` for a free node or a dead key.
     value: Value,
-    /// The key's hash ([`hash_key`]), so rehashing never needs the strings.
-    hash: u32,
+    /// Packed key payload (handle bits, integer, float bits, boolean).
+    key_val: u64,
     /// Offset to the next node in the collision chain, 0 at the end.
     next: i32,
+    /// Packed key tag (`KEY_NIL` for a node that has never been used).
+    key_tag: u8,
+}
+
+impl Node {
+    #[inline(always)]
+    fn key(self) -> Value {
+        unpack_key(self.key_tag, self.key_val)
+    }
+
+    #[inline(always)]
+    fn set_key(&mut self, key: Value) {
+        let (tag, val) = pack_key(key);
+        self.key_tag = tag;
+        self.key_val = val;
+    }
+
+    #[inline(always)]
+    fn key_is_nil(self) -> bool {
+        self.key_tag == KEY_NIL
+    }
 }
 
 const FREE_NODE: Node = Node {
-    key: Value::Nil,
     value: Value::Nil,
-    hash: 0,
+    key_val: 0,
     next: 0,
+    key_tag: KEY_NIL,
 };
 
-/// A Lua table.
+/// A small free-list pool of array and hash buffers recycled when dead tables
+/// are swept, avoiding repeated `malloc`/`free` churn for short-lived tables.
+#[derive(Debug, Default)]
+pub(crate) struct TablePool {
+    /// Pooled array parts for lengths `1..=8` (`arrays[len - 1]`).
+    arrays: [Vec<Box<[Value]>>; 8],
+    /// Pooled hash parts for power-of-two lengths `1, 2, 4, 8`.
+    nodes: [Vec<Box<[Node]>>; 4],
+}
+
+impl TablePool {
+    const MAX_PER_BUCKET: usize = 256;
+
+    /// Returns any small buffers of `table` to the pool before `table` is dropped.
+    #[inline]
+    pub(crate) fn recycle(&mut self, table: &mut Table) {
+        let alen = table.array.len();
+        if (1..=8).contains(&alen) {
+            let bucket = &mut self.arrays[alen - 1];
+            if bucket.len() < Self::MAX_PER_BUCKET {
+                let mut buf = core::mem::take(&mut table.array);
+                buf.fill(Value::Nil);
+                bucket.push(buf);
+            }
+        }
+        let nlen = table.nodes.len();
+        if matches!(nlen, 1 | 2 | 4 | 8) {
+            let bucket = &mut self.nodes[nlen.trailing_zeros() as usize];
+            if bucket.len() < Self::MAX_PER_BUCKET {
+                let mut buf = core::mem::take(&mut table.nodes);
+                buf.fill(FREE_NODE);
+                bucket.push(buf);
+            }
+        }
+    }
+
+    /// Allocates a table using pooled buffers when available.
+    #[inline]
+    pub(crate) fn alloc_table(&mut self, narray: usize, nhash: usize) -> Table {
+        let narray = narray.min(MAX_ASIZE);
+        let array = if (1..=8).contains(&narray) {
+            self.arrays[narray - 1]
+                .pop()
+                .unwrap_or_else(|| vec![Value::Nil; narray].into_boxed_slice())
+        } else if narray == 0 {
+            Box::new([])
+        } else {
+            vec![Value::Nil; narray].into_boxed_slice()
+        };
+        let nnodes = node_count(nhash);
+        let nodes = if matches!(nnodes, 1 | 2 | 4 | 8) {
+            self.nodes[nnodes.trailing_zeros() as usize]
+                .pop()
+                .unwrap_or_else(|| vec![FREE_NODE; nnodes].into_boxed_slice())
+        } else if nnodes == 0 {
+            Box::new([])
+        } else {
+            vec![FREE_NODE; nnodes].into_boxed_slice()
+        };
+        Table {
+            last_free: nodes.len() as u32,
+            array,
+            nodes,
+            metatable: None,
+            len_hint: Cell::new((narray / 2) as u32),
+            flags: Cell::new(0),
+        }
+    }
+
+    /// Releases all pooled buffers (on full or emergency GC).
+    pub(crate) fn clear(&mut self) {
+        for b in &mut self.arrays {
+            b.clear();
+        }
+        for b in &mut self.nodes {
+            b.clear();
+        }
+    }
+}
+
+/// A Lua table (56 bytes, so `Slot<Table>` is exactly 64 bytes = 1 cache line).
 #[derive(Debug, Default)]
 pub(crate) struct Table {
-    array: Vec<Value>,
+    array: Box<[Value]>,
     /// Empty (no hash part) or a power-of-two number of nodes.
-    nodes: Vec<Node>,
-    /// Free nodes are searched below this index (`lastfree`).
-    last_free: usize,
+    nodes: Box<[Node]>,
     metatable: Option<Gc<Table>>,
+    /// Free nodes are searched below this index (`lastfree`).
+    last_free: u32,
     /// The last border found in the array part (`lenhint`), where the next
     /// `#` starts searching. Meaningful only with an array part.
     len_hint: Cell<u32>,
@@ -308,11 +457,11 @@ impl Table {
     /// An empty table with room for `narray` array entries and `nhash` other
     /// keys (`lua_createtable`, `table.create`).
     pub(crate) fn with_capacity(narray: usize, nhash: usize) -> Self {
-        let nodes = vec![FREE_NODE; node_count(nhash)];
+        let nodes = vec![FREE_NODE; node_count(nhash)].into_boxed_slice();
         let narray = narray.min(MAX_ASIZE);
         Table {
-            array: vec![Value::Nil; narray],
-            last_free: nodes.len(),
+            last_free: nodes.len() as u32,
+            array: vec![Value::Nil; narray].into_boxed_slice(),
             nodes,
             metatable: None,
             // `luaH_resize` sets the initial hint.
@@ -340,9 +489,10 @@ impl Table {
         }
         array.resize(narray, Value::Nil);
         nodes.resize(nnodes, FREE_NODE);
+        let nodes = nodes.into_boxed_slice();
         Ok(Table {
-            array,
-            last_free: nodes.len(),
+            last_free: nodes.len() as u32,
+            array: array.into_boxed_slice(),
             nodes,
             metatable: None,
             len_hint: Cell::new((narray / 2) as u32),
@@ -367,7 +517,7 @@ impl Table {
     /// Bytes owned outside the table struct (for heap accounting).
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.array.capacity() * size_of::<Value>() + self.nodes.capacity() * size_of::<Node>()
+        self.array.len() * size_of::<Value>() + self.nodes.len() * size_of::<Node>()
     }
 
     /// Estimated heap bytes for an array of `narray` values and a hash part
@@ -399,6 +549,21 @@ impl Table {
         &self.array
     }
 
+    /// Mutable view of the array part, for fast-path in-place operations
+    /// (`table.sort`, `table.insert`, `table.remove`).
+    #[cfg(feature = "lib-table")]
+    #[inline]
+    pub(crate) fn array_part_mut(&mut self) -> &mut [Value] {
+        &mut self.array
+    }
+
+    /// Updates the cached border hint.
+    #[cfg(feature = "lib-table")]
+    #[inline]
+    pub(crate) fn set_len_hint(&self, hint: u32) {
+        self.len_hint.set(hint);
+    }
+
     /// Mutable access to the array part.
     #[inline]
     pub(crate) fn array_mut(&mut self) -> &mut [Value] {
@@ -412,7 +577,7 @@ impl Table {
         self.nodes
             .iter()
             .filter(|n| !n.value.is_nil())
-            .map(|n| (n.key, n.value))
+            .map(|n| (n.key(), n.value))
     }
 
     /// Removes every value of the array part for which `keep` is false
@@ -431,7 +596,7 @@ impl Table {
     /// the next rehash drops it.
     pub(crate) fn retain_nodes(&mut self, mut keep: impl FnMut(Value, Value) -> bool) {
         for node in &mut self.nodes {
-            if !node.value.is_nil() && !keep(node.key, node.value) {
+            if !node.value.is_nil() && !keep(node.key(), node.value) {
                 node.value = Value::Nil;
             }
         }
@@ -472,7 +637,28 @@ impl Table {
         let mut i = self.main_position(key, hash);
         loop {
             let node = self.nodes.get(i)?;
-            if node.hash == hash && eq(node.key) {
+            if !node.key_is_nil() && eq(node.key()) {
+                return Some(i);
+            }
+            if node.next == 0 {
+                return None;
+            }
+            i = i.wrapping_add_signed(node.next as isize);
+        }
+    }
+
+    /// The node holding integer key `k` in the hash part, including dead keys.
+    #[inline]
+    fn find_int_node(&self, k: i64, hash: u32) -> Option<usize> {
+        let size = self.nodes.len();
+        if size == 0 {
+            return None;
+        }
+        let mut i = hash as usize % ((size - 1) | 1);
+        let target = k as u64;
+        loop {
+            let node = self.nodes.get(i)?;
+            if node.key_tag == KEY_INT && node.key_val == target {
                 return Some(i);
             }
             if node.next == 0 {
@@ -496,13 +682,141 @@ impl Table {
 
     #[cold]
     fn get_int_hash(&self, k: i64) -> Value {
-        let key = Value::Integer(k);
-        self.find_node(
-            key,
-            int_hash(k),
-            |n| matches!(n, Value::Integer(j) if j == k),
-        )
-        .map_or(Value::Nil, |n| self.nodes[n].value)
+        self.find_int_node(k, int_hash(k))
+            .map_or(Value::Nil, |n| self.nodes[n].value)
+    }
+
+    /// Fast array-only reference lookup for integer key `k` (zero cold calls).
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn array_get_int_ref(&self, k: i64) -> Option<&Value> {
+        let v = self.array.get(int_key_index(k))?;
+        (!v.is_nil()).then_some(v)
+    }
+
+    /// Overwrites an existing non-nil array entry for `k` with `value`
+    /// without resizing or clearing `flags`. Callers must only pass
+    /// non-collectable `value` (no GC barrier needed).
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn set_existing_array_nocoll(&mut self, k: i64, value: Value) -> bool {
+        if let Some(slot) = self.array.get_mut(int_key_index(k)) {
+            if !slot.is_nil() {
+                *slot = value;
+                return true;
+            }
+        }
+        false
+    }
+
+    /// Fast in-place write for a short-string key without resizing or GC
+    /// barriers. When `allow_insert` is true (table is not black), also
+    /// inserts into an empty main-position `KEY_NIL` slot on metatable-free
+    /// tables (e.g. table constructors `{ x = x, y = y }`).
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn set_fast_short_str_nobarrier(
+        &mut self,
+        key: Gc<LuaString>,
+        hash: u32,
+        value: Value,
+        allow_insert: bool,
+    ) -> bool {
+        let nodes = &mut self.nodes[..];
+        let len = nodes.len();
+        if len == 0 {
+            return false;
+        }
+        let mp = (hash as usize) & (len - 1);
+        let key_bits = key.raw_bits();
+        let Some(first) = nodes.get_mut(mp) else {
+            return false;
+        };
+        if first.key_tag == KEY_STR && first.key_val == key_bits {
+            if !first.value.is_nil() {
+                first.value = value;
+                return true;
+            }
+            return false;
+        }
+        if first.key_tag == KEY_NIL {
+            if allow_insert && self.metatable.is_none() && !value.is_nil() {
+                first.key_tag = KEY_STR;
+                first.key_val = key_bits;
+                first.value = value;
+                self.flags.set(0);
+                return true;
+            }
+            return false;
+        }
+        let mut next = first.next;
+        let mut i = mp;
+        while next != 0 {
+            i = i.wrapping_add_signed(next as isize);
+            let Some(node) = nodes.get_mut(i) else {
+                return false;
+            };
+            if node.key_tag == KEY_STR && node.key_val == key_bits {
+                if !node.value.is_nil() {
+                    node.value = value;
+                    return true;
+                }
+                return false;
+            }
+            next = node.next;
+        }
+        false
+    }
+
+    /// Reference to the non-nil value at integer key `k`, avoiding copying a
+    /// 16-byte `Value` through the stack just to check `is_nil()`.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn get_int_ref(&self, k: i64) -> Option<&Value> {
+        if let Some(v) = self.array.get(int_key_index(k)) {
+            return (!v.is_nil()).then_some(v);
+        }
+        if self.nodes.is_empty() {
+            return None;
+        }
+        self.get_int_hash_ref(k)
+    }
+
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[cold]
+    fn get_int_hash_ref(&self, k: i64) -> Option<&Value> {
+        let n = self.find_int_node(k, int_hash(k))?;
+        let v = &self.nodes[n].value;
+        (!v.is_nil()).then_some(v)
+    }
+
+    /// Reference to the non-nil value at short-string key `key` with
+    /// precomputed `hash`.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn get_short_str_ref(&self, key: Gc<LuaString>, hash: u32) -> Option<&Value> {
+        let nodes = &self.nodes[..];
+        let len = nodes.len();
+        if len == 0 {
+            return None;
+        }
+        let mp = (hash as usize) & (len - 1);
+        let first = nodes.get(mp)?;
+        let key_bits = key.raw_bits();
+        if first.key_tag == KEY_STR && first.key_val == key_bits {
+            return (!first.value.is_nil()).then_some(&first.value);
+        }
+        let mut next = first.next;
+        let mut i = mp;
+        while next != 0 {
+            i = i.wrapping_add_signed(next as isize);
+            let node = nodes.get(i)?;
+            if node.key_tag == KEY_STR && node.key_val == key_bits {
+                return (!node.value.is_nil()).then_some(&node.value);
+            }
+            next = node.next;
+        }
+        None
     }
 
     /// `t[key]` for a short-string key with the precomputed `hash`
@@ -511,25 +825,27 @@ impl Table {
     /// [`keys_equal`].
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn get_short_str(&self, key: Gc<LuaString>, hash: u32) -> Value {
-        if self.nodes.is_empty() {
+        let nodes = &self.nodes[..];
+        let len = nodes.len();
+        if len == 0 {
             return Value::Nil;
         }
-        let mask = self.nodes.len() - 1;
-        let mp = hash as usize & mask;
-        let Some(first) = self.nodes.get(mp) else {
+        let mp = (hash as usize) & (len - 1);
+        let Some(first) = nodes.get(mp) else {
             return Value::Nil;
         };
-        if matches!(first.key, Value::String(h) if h == key) {
+        let key_bits = key.raw_bits();
+        if first.key_tag == KEY_STR && first.key_val == key_bits {
             return first.value;
         }
         let mut next = first.next;
         let mut i = mp;
         while next != 0 {
             i = i.wrapping_add_signed(next as isize);
-            let Some(node) = self.nodes.get(i) else {
+            let Some(node) = nodes.get(i) else {
                 return Value::Nil;
             };
-            if matches!(node.key, Value::String(h) if h == key) {
+            if node.key_tag == KEY_STR && node.key_val == key_bits {
                 return node.value;
             }
             next = node.next;
@@ -570,12 +886,7 @@ impl Table {
             *slot = value;
             return true;
         }
-        let key = Value::Integer(k);
-        match self.find_node(
-            key,
-            int_hash(k),
-            |n| matches!(n, Value::Integer(j) if j == k),
-        ) {
+        match self.find_int_node(k, int_hash(k)) {
             Some(n) if !self.nodes[n].value.is_nil() => {
                 self.nodes[n].value = value;
                 true
@@ -588,20 +899,21 @@ impl Table {
     /// outside the array part.
     pub(crate) fn fast_set_int_fallback(
         &mut self,
+        strings: &Arena<LuaString>,
         k: i64,
         value: Value,
         max_growth: Option<usize>,
     ) -> Result<bool, TableError> {
         let key = Value::Integer(k);
         let hash = int_hash(k);
-        match self.find_node(key, hash, |n| matches!(n, Value::Integer(j) if j == k)) {
+        match self.find_int_node(k, hash) {
             Some(n) if !self.nodes[n].value.is_nil() || self.metatable.is_none() => {
                 self.nodes[n].value = value;
                 Ok(true)
             }
             None if self.metatable.is_none() => {
                 if !value.is_nil() {
-                    self.insert_absent(key, hash, value, max_growth)?;
+                    self.insert_absent(strings, key, hash, value, max_growth)?;
                 }
                 Ok(true)
             }
@@ -619,13 +931,15 @@ impl Table {
         hash: u32,
         value: Value,
     ) -> bool {
-        if self.nodes.is_empty() {
+        let len = self.nodes.len();
+        if len == 0 {
             return false;
         }
-        let mut i = hash as usize & (self.nodes.len() - 1);
+        let key_bits = key.raw_bits();
+        let mut i = (hash as usize) & (len - 1);
         loop {
             let node = &mut self.nodes[i];
-            if matches!(node.key, Value::String(x) if x == key) {
+            if node.key_tag == KEY_STR && node.key_val == key_bits {
                 if node.value.is_nil() {
                     return false;
                 }
@@ -656,17 +970,18 @@ impl Table {
         hash: u32,
         value: Value,
     ) -> Option<(bool, bool)> {
-        if self.nodes.is_empty() {
+        let len = self.nodes.len();
+        if len == 0 {
             return if self.metatable.is_none() {
                 None
             } else {
                 Some((false, false))
             };
         }
-        let mask = self.nodes.len() - 1;
-        let mp = hash as usize & mask;
-        let first = self.nodes.get_mut(mp)?;
-        if matches!(first.key, Value::String(x) if x == key) {
+        let mp = (hash as usize) & (len - 1);
+        let first = &mut self.nodes[mp];
+        let key_bits = key.raw_bits();
+        if first.key_tag == KEY_STR && first.key_val == key_bits {
             if first.value.is_nil() {
                 if self.metatable.is_some() {
                     return Some((false, false));
@@ -676,11 +991,11 @@ impl Table {
             first.value = value;
             return Some((true, false));
         }
-        if first.key.is_nil() {
+        if first.key_tag == KEY_NIL {
             if self.metatable.is_none() {
                 if !value.is_nil() {
-                    first.key = Value::String(key);
-                    first.hash = hash;
+                    first.key_tag = KEY_STR;
+                    first.key_val = key_bits;
                     first.value = value;
                     self.flags.set(0);
                     return Some((true, true));
@@ -696,7 +1011,7 @@ impl Table {
             let Some(node) = self.nodes.get_mut(i) else {
                 break;
             };
-            if matches!(node.key, Value::String(x) if x == key) {
+            if node.key_tag == KEY_STR && node.key_val == key_bits {
                 if node.value.is_nil() {
                     if self.metatable.is_some() {
                         return Some((false, false));
@@ -720,6 +1035,7 @@ impl Table {
     /// hash part was empty.
     pub(crate) fn fast_set_short_str_insert(
         &mut self,
+        strings: &Arena<LuaString>,
         key: Gc<LuaString>,
         hash: u32,
         value: Value,
@@ -727,7 +1043,7 @@ impl Table {
     ) -> Result<(), TableError> {
         self.flags.set(0);
         if !value.is_nil() {
-            self.insert_absent(Value::String(key), hash, value, max_growth)?;
+            self.insert_absent(strings, Value::String(key), hash, value, max_growth)?;
         }
         Ok(())
     }
@@ -754,7 +1070,7 @@ impl Table {
                     }
                     return Ok(false);
                 }
-                return self.fast_set_int_fallback(k, value, max_growth);
+                return self.fast_set_int_fallback(strings, k, value, max_growth);
             }
             Value::Nil => return Ok(false),
             Value::Float(f) if f.is_nan() => return Ok(false),
@@ -762,21 +1078,11 @@ impl Table {
                 let s = strings.get(h)?;
                 let hash = s.hash();
                 if s.kind() == StringKind::Short {
-                    if self.set_short_str_existing(h, hash, value) {
-                        return Ok(true);
+                    if let Some((done, _)) = self.fast_set_short_str_in_place(h, hash, value) {
+                        return Ok(done);
                     }
-                    if self.metatable.is_none() {
-                        self.flags.set(0);
-                        if let Some(n) =
-                            self.find_node(key, hash, |n| matches!(n, Value::String(x) if x == h))
-                        {
-                            self.nodes[n].value = value;
-                        } else if !value.is_nil() {
-                            self.insert_absent(key, hash, value, max_growth)?;
-                        }
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                    self.fast_set_short_str_insert(strings, h, hash, value, max_growth)?;
+                    return Ok(true);
                 }
                 (
                     hash,
@@ -806,7 +1112,7 @@ impl Table {
                     if is_str {
                         self.flags.set(0);
                     }
-                    self.insert_absent(key, hash, value, max_growth)?;
+                    self.insert_absent(strings, key, hash, value, max_growth)?;
                 }
                 Ok(true)
             }
@@ -917,7 +1223,7 @@ impl Table {
             Value::Nil => return Err(TableError::NilIndex),
             Value::Float(f) if f.is_nan() => return Err(TableError::NanIndex),
             Value::Integer(k) => {
-                return self.set_int(k, value, max_growth);
+                return self.set_int(strings, k, value, max_growth);
             }
             Value::String(h) => {
                 let (hash, is_short) = match hash {
@@ -936,7 +1242,7 @@ impl Table {
                 if let Some(n) = found {
                     self.nodes[n].value = value;
                 } else if !value.is_nil() {
-                    self.insert_absent(key, hash, value, max_growth)?;
+                    self.insert_absent(strings, key, hash, value, max_growth)?;
                 }
                 return Ok(());
             }
@@ -948,7 +1254,7 @@ impl Table {
             return Ok(());
         }
         if !value.is_nil() {
-            self.insert_absent(key, hash, value, max_growth)?;
+            self.insert_absent(strings, key, hash, value, max_growth)?;
         }
         Ok(())
     }
@@ -956,6 +1262,7 @@ impl Table {
     /// `t[k] = value` for an integer key.
     pub(crate) fn set_int(
         &mut self,
+        strings: &Arena<LuaString>,
         k: i64,
         value: Value,
         max_growth: Option<usize>,
@@ -966,10 +1273,10 @@ impl Table {
         }
         let key = Value::Integer(k);
         let hash = int_hash(k);
-        if let Some(n) = self.find_node(key, hash, |n| matches!(n, Value::Integer(j) if j == k)) {
+        if let Some(n) = self.find_int_node(k, hash) {
             self.nodes[n].value = value;
         } else if !value.is_nil() {
-            self.insert_absent(key, hash, value, max_growth)?;
+            self.insert_absent(strings, key, hash, value, max_growth)?;
         }
         Ok(())
     }
@@ -978,6 +1285,7 @@ impl Table {
     #[inline]
     pub(crate) fn set_list(
         &mut self,
+        strings: &Arena<LuaString>,
         last: usize,
         values: &[Value],
         max_growth: Option<usize>,
@@ -991,7 +1299,7 @@ impl Table {
             self.array[start..last].copy_from_slice(values);
         } else {
             for (idx, &v) in values.iter().enumerate() {
-                self.set_int((start + idx + 1) as i64, v, max_growth)?;
+                self.set_int(strings, (start + idx + 1) as i64, v, max_growth)?;
             }
         }
         Ok(())
@@ -1001,6 +1309,7 @@ impl Table {
     /// node that is not reachable any more after a rehash).
     fn insert_absent(
         &mut self,
+        strings: &Arena<LuaString>,
         key: Value,
         hash: u32,
         value: Value,
@@ -1012,28 +1321,36 @@ impl Table {
                 return Ok(());
             }
         }
-        if !self.insert_node(key, hash, value) {
-            self.rehash(key, max_growth)?;
+        if !self.insert_node(strings, key, hash, value)? {
+            self.rehash(strings, key, max_growth)?;
             // The resized table has room for the key, in one of the parts.
-            self.insert_absent(key, hash, value, None)?;
+            self.insert_absent(strings, key, hash, value, None)?;
         }
         Ok(())
     }
 
     /// Puts a new key into the hash part (`luaH_newkey`). Returns `false` if
     /// there is no free node.
-    fn insert_node(&mut self, key: Value, hash: u32, value: Value) -> bool {
+    fn insert_node(
+        &mut self,
+        strings: &Arena<LuaString>,
+        key: Value,
+        hash: u32,
+        value: Value,
+    ) -> Result<bool, TableError> {
         if self.nodes.is_empty() {
-            return false;
+            return Ok(false);
         }
         let mut mp = self.main_position(key, hash);
         // A node with a dead key at the main position is reused directly.
         if !self.nodes[mp].value.is_nil() {
             let Some(free) = self.free_position() else {
-                return false;
+                return Ok(false);
             };
             let colliding = self.nodes[mp];
-            let other = self.main_position(colliding.key, colliding.hash);
+            let colliding_key = colliding.key();
+            let colliding_hash = hash_key(strings, colliding_key)?;
+            let other = self.main_position(colliding_key, colliding_hash);
             if other != mp {
                 // The colliding node is not in its main position: move it to
                 // the free node and give its place to the new key.
@@ -1062,18 +1379,18 @@ impl Table {
             }
         }
         let node = &mut self.nodes[mp];
-        node.key = key;
-        node.hash = hash;
+        node.set_key(key);
         node.value = value;
-        true
+        Ok(true)
     }
 
     /// A node that has never been used (`getfreepos`).
     fn free_position(&mut self) -> Option<usize> {
         while self.last_free > 0 {
             self.last_free -= 1;
-            if self.nodes[self.last_free].key.is_nil() {
-                return Some(self.last_free);
+            let idx = self.last_free as usize;
+            if self.nodes[idx].key_is_nil() {
+                return Some(idx);
             }
         }
         None
@@ -1082,7 +1399,12 @@ impl Table {
     /// Resizes the table for its live keys plus `extra` (`rehash`). The
     /// array part is resized only if an array index is involved, in the
     /// hash part or as `extra`.
-    fn rehash(&mut self, extra: Value, max_growth: Option<usize>) -> Result<(), TableError> {
+    fn rehash(
+        &mut self,
+        strings: &Arena<LuaString>,
+        extra: Value,
+        max_growth: Option<usize>,
+    ) -> Result<(), TableError> {
         let mut ct = Counters {
             total: 1, // the extra key
             na: 0,
@@ -1106,7 +1428,7 @@ impl Table {
             // repeated resizes.
             nhash += nhash >> 2;
         }
-        self.resize(array_size, nhash, max_growth)
+        self.resize(strings, array_size, nhash, max_growth)
     }
 
     /// Counts the used array slots per power-of-two slice (`numusearray`).
@@ -1137,13 +1459,13 @@ impl Table {
             if node.value.is_nil() {
                 // A key whose value was removed (a dead key); free nodes
                 // have no key.
-                if !node.key.is_nil() {
+                if !node.key_is_nil() {
                     ct.deleted = true;
                 }
             } else {
                 ct.total += 1;
-                if let Value::Integer(k) = node.key {
-                    ct.count_int(k);
+                if node.key_tag == KEY_INT {
+                    ct.count_int(node.key_val as i64);
                 }
             }
         }
@@ -1153,10 +1475,16 @@ impl Table {
     /// size (`luaH_resizearray`, for `OP_SETLIST`).
     pub(crate) fn resize_array(
         &mut self,
+        strings: &Arena<LuaString>,
         array_size: usize,
         max_growth: Option<usize>,
     ) -> Result<(), TableError> {
-        self.resize(array_size.min(MAX_ASIZE), self.nodes.len(), max_growth)
+        self.resize(
+            strings,
+            array_size.min(MAX_ASIZE),
+            self.nodes.len(),
+            max_growth,
+        )
     }
 
     /// Gives the table an array part of `array_size` and a hash part for
@@ -1166,6 +1494,7 @@ impl Table {
     /// without altering the table if the growth is refused.
     fn resize(
         &mut self,
+        strings: &Arena<LuaString>,
         array_size: usize,
         nhash: usize,
         max_growth: Option<usize>,
@@ -1185,35 +1514,48 @@ impl Table {
         if new_nodes.try_reserve_exact(nnodes).is_err() {
             return Err(TableError::NoMemory);
         }
-        if array_size > self.array.len() {
-            let extra = array_size - self.array.len();
-            if self.array.try_reserve(extra).is_err() {
+        let new_array = if array_size != self.array.len() {
+            let mut v = Vec::new();
+            if v.try_reserve_exact(array_size).is_err() {
                 return Err(TableError::NoMemory);
             }
-        }
+            let keep = self.array.len().min(array_size);
+            v.extend_from_slice(&self.array[..keep]);
+            v.resize(array_size, Value::Nil);
+            Some(v.into_boxed_slice())
+        } else {
+            None
+        };
         new_nodes.resize(nnodes, FREE_NODE);
-        let old_nodes = core::mem::replace(&mut self.nodes, new_nodes);
-        self.last_free = self.nodes.len();
-        if array_size < self.array.len() {
-            let tail = self.array.split_off(array_size);
-            self.array.shrink_to_fit();
-            for (i, value) in tail.into_iter().enumerate() {
-                if !value.is_nil() {
-                    // `array_size + i + 1 <= MAX_ASIZE` fits in an `i64`.
-                    let k = (array_size + i + 1) as i64;
-                    let _ = self.insert_absent(Value::Integer(k), int_hash(k), value, None);
+        let old_nodes = core::mem::replace(&mut self.nodes, new_nodes.into_boxed_slice());
+        self.last_free = self.nodes.len() as u32;
+        if let Some(new_array) = new_array {
+            let old_array = core::mem::replace(&mut self.array, new_array);
+            if array_size < old_array.len() {
+                for (i, &value) in old_array[array_size..].iter().enumerate() {
+                    if !value.is_nil() {
+                        // `array_size + i + 1 <= MAX_ASIZE` fits in an `i64`.
+                        let k = (array_size + i + 1) as i64;
+                        let _ = self.insert_absent(
+                            strings,
+                            Value::Integer(k),
+                            int_hash(k),
+                            value,
+                            None,
+                        );
+                    }
                 }
             }
-        } else {
-            self.array.resize(array_size, Value::Nil);
         }
         if array_size > 0 {
             // An initial hint for `#`.
             self.len_hint.set((array_size / 2) as u32);
         }
-        for node in old_nodes {
+        for node in old_nodes.iter() {
             if !node.value.is_nil() {
-                let _ = self.insert_absent(node.key, node.hash, node.value, None);
+                let key = node.key();
+                let hash = hash_key(strings, key)?;
+                let _ = self.insert_absent(strings, key, hash, node.value, None);
             }
         }
         Ok(())
@@ -1244,7 +1586,7 @@ impl Table {
             .iter()
             .skip(node_start)
             .find(|n| !n.value.is_nil())
-            .map(|n| (n.key, n.value)))
+            .map(|n| (n.key(), n.value)))
     }
 
     /// The traversal index after `key`: array slots are numbered first, then
@@ -1422,7 +1764,7 @@ impl Trace for Table {
         }
         for node in &self.nodes {
             if !node.value.is_nil() {
-                tracer.mark_value(node.key);
+                tracer.mark_value(node.key());
                 tracer.mark_value(node.value);
             }
         }

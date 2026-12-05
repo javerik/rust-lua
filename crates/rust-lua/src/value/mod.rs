@@ -13,9 +13,9 @@ mod string;
 
 // #37 uses `Continuation` and `KStatus` through `object`.
 pub(crate) use object::{
-    CallInfo, ConstHash, Continuation, KStatus, LuaFunction, LuaProto, Payload, ProtoData,
-    RustClosure, RustFn, RustFunction, RustUpvals, Thread, ThreadStatus, Upvals, Upvalue, Userdata,
-    cist, hook,
+    CallInfo, ConstHash, Continuation, FrameCont, HookState, KStatus, LuaFunction, LuaProto,
+    Payload, ProtoData, RustClosure, RustFn, RustFunction, RustUpvals, Thread, ThreadInner,
+    ThreadStatus, Upvals, Upvalue, Userdata, cist, hook,
 };
 pub(crate) use string::{LuaString, MAX_SHORT_LEN, StringKind, hash_bytes};
 
@@ -31,6 +31,13 @@ pub(crate) enum Value {
     Boolean(bool),
     Integer(i64),
     Float(f64),
+    /// A light userdata (`LUA_TLIGHTUSERDATA`): an opaque identity
+    /// compared by value. The port has no pointers to hand out; the only
+    /// light userdata are the upvalue identities of `debug.upvalueid`
+    /// (#15). Placed before heap variants so all collectable variants are
+    /// contiguous.
+    #[cfg_attr(not(feature = "lib-debug"), allow(dead_code))]
+    LightUserdata(u64),
     String(Gc<LuaString>),
     Table(Gc<Table>),
     LuaFunction(Gc<LuaFunction>),
@@ -39,12 +46,6 @@ pub(crate) enum Value {
     #[allow(dead_code)]
     Userdata(Gc<Userdata>),
     Thread(Gc<Thread>),
-    /// A light userdata (`LUA_TLIGHTUSERDATA`): an opaque identity
-    /// compared by value. The port has no pointers to hand out; the only
-    /// light userdata are the upvalue identities of `debug.upvalueid`
-    /// (#15).
-    #[cfg_attr(not(feature = "lib-debug"), allow(dead_code))]
-    LightUserdata(u64),
 }
 
 impl Value {

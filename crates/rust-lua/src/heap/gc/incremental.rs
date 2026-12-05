@@ -281,8 +281,34 @@ impl Heap {
             }
             let n = budget.min(cursor.limit - cursor.next);
             let step = match cursor.arena {
-                0 => sweep_arena(&mut self.strings, cursor.next, n, white, &mut freed_bytes),
-                1 => sweep_arena(&mut self.tables, cursor.next, n, white, &mut freed_bytes),
+                0 => {
+                    let interned = &mut self.interned;
+                    self.strings.sweep_step(
+                        cursor.next,
+                        n,
+                        white,
+                        &mut |h, o| {
+                            freed_bytes += crate::heap::object_bytes(&o);
+                            if o.kind() == crate::value::StringKind::Short {
+                                interned.remove(o.hash(), h);
+                            }
+                        },
+                        &mut |_| {},
+                    )
+                }
+                1 => {
+                    let pool = &mut self.table_pool;
+                    self.tables.sweep_step(
+                        cursor.next,
+                        n,
+                        white,
+                        &mut |_, mut o| {
+                            freed_bytes += crate::heap::object_bytes(&o);
+                            pool.recycle(&mut o);
+                        },
+                        &mut |_| {},
+                    )
+                }
                 2 => sweep_arena(
                     &mut self.lua_functions,
                     cursor.next,
@@ -298,7 +324,19 @@ impl Heap {
                     &mut freed_bytes,
                 ),
                 4 => sweep_arena(&mut self.userdata, cursor.next, n, white, &mut freed_bytes),
-                5 => sweep_arena(&mut self.threads, cursor.next, n, white, &mut freed_bytes),
+                5 => {
+                    let pool = &mut self.thread_pool;
+                    self.threads.sweep_step(
+                        cursor.next,
+                        n,
+                        white,
+                        &mut |_, o| {
+                            freed_bytes += crate::heap::object_bytes(&o);
+                            pool.recycle(o);
+                        },
+                        &mut |_| {},
+                    )
+                }
                 6 => sweep_arena(&mut self.protos, cursor.next, n, white, &mut freed_bytes),
                 7 => sweep_arena(&mut self.upvalues, cursor.next, n, white, &mut freed_bytes),
                 _ => unreachable!("there are {SWEEP_ARENAS} arenas"),
@@ -417,7 +455,7 @@ fn sweep_arena<T: HeapObject>(
         start,
         max,
         white,
-        &mut |o| *freed_bytes += crate::heap::object_bytes(o),
+        &mut |_, o| *freed_bytes += crate::heap::object_bytes(&o),
         &mut |_| {},
     )
 }

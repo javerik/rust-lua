@@ -1,25 +1,14 @@
 //! The intern table for short strings (`stringtable` in `lstring.c`).
 //!
-//! An open-addressing hash set with linear probing over [`Gc<LuaString>`]
-//! handles. Each slot also stores the string's hash, so growing and
-//! rebuilding the table never touches the strings themselves. Lookups compare
-//! the bytes through the string arena.
+//! An open-addressing hash set with linear probing and backward-shift
+//! deletion (no tombstones) over [`Gc<LuaString>`] handles. Each slot stores
+//! the string's hash, so growing and probing only touch the string arena on a
+//! 32-bit hash match.
 //!
-//! Removing a string leaves a tombstone, which keeps the probe sequences of
-//! later entries intact; tombstones are reused by insertions and dropped
-//! when the table is rebuilt, which happens only when entries plus
-//! tombstones reach the load factor or the table shrinks. (Rebuilding after
-//! every collection that freed a string cost 13% of the `strings` benchmark,
-//! #79.)
-//!
-//! The collector (#24) calls [`StringTable::retain`] to drop the handles of
-//! strings it is about to free, **before** freeing them. A handle that is
-//! stale anyway is treated as "no match", so a missed removal can never make
-//! a lookup return a freed or wrong string.
-//!
-//! With an incremental collector (#14), a lookup can find a string that the
-//! current cycle has not marked yet; #14 must then mark it (as the reference
-//! does with `changewhite` in `internshrstr`) before handing it out.
+//! When the collector sweeps a dead short string, it calls
+//! [`StringTable::remove`] with the string's hash and handle, unlinking it in
+//! O(1) without walking the table or leaving tombstones. A stale handle (e.g.
+//! in tests that remove directly from the arena) is treated as "no match".
 
 use alloc::vec;
 use alloc::vec::Vec;
@@ -31,9 +20,7 @@ use crate::value::LuaString;
 /// reference; strings of the standard library alone fill a good part).
 const MIN_CAPACITY: usize = 128;
 
-/// A slot of the table (`16` bytes). When `string` is `None`, `hash == 0`
-/// is an empty slot and `hash != 0` is a tombstone (which keeps the probe
-/// sequences of the entries after it intact without rebuilding the table).
+/// A slot of the table (`16` bytes).
 #[derive(Clone, Copy)]
 struct Slot {
     hash: u32,
@@ -43,11 +30,6 @@ struct Slot {
 impl Slot {
     const EMPTY: Self = Self {
         hash: 0,
-        string: None,
-    };
-
-    const TOMBSTONE: Self = Self {
-        hash: 1,
         string: None,
     };
 
@@ -67,15 +49,12 @@ pub(crate) struct StringTable {
     slots: Vec<Slot>,
     /// The number of occupied (`Some`) slots.
     len: usize,
-    /// The number of tombstone slots.
-    tombstones: usize,
 }
 
 impl core::fmt::Debug for StringTable {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         f.debug_struct("StringTable")
             .field("len", &self.len)
-            .field("tombstones", &self.tombstones)
             .field("capacity", &self.slots.len())
             .finish()
     }
@@ -105,7 +84,7 @@ impl StringTable {
         self.slots.len()
     }
 
-    #[inline]
+    #[inline(always)]
     fn mask(&self) -> usize {
         self.slots.len() - 1
     }
@@ -124,12 +103,10 @@ impl StringTable {
         }
         let mask = self.mask();
         let mut i = hash as usize & mask;
-        // Entries and tombstones together never exceed 3/4 of the slots,
-        // so the loop ends at an empty slot.
         loop {
             let slot = self.slots[i];
             match slot.string {
-                None if slot.hash == 0 => return None,
+                None => return None,
                 Some(s)
                     if slot.hash == hash
                         && strings
@@ -144,60 +121,38 @@ impl StringTable {
         }
     }
 
-    /// Looks up `bytes` with `hash`, or returns the first available slot on
-    /// the probe path (`Err(Some(i))`) so the caller can insert without
-    /// probing a second time. Stale entries encountered on the probe path
-    /// are turned into tombstones and reused.
+    /// Looks up `bytes` with `hash`, or returns the empty slot at the end of
+    /// the probe path (`Err(Some(i))`) if inserting will stay within the 50%
+    /// load factor, or `Err(None)` if the table needs to grow first.
     #[inline]
     pub(crate) fn find_or_slot(
-        &mut self,
+        &self,
         strings: &Arena<LuaString>,
         bytes: &[u8],
         hash: u32,
     ) -> Result<Gc<LuaString>, Option<usize>> {
-        if self.slots.is_empty() {
+        let cap = self.slots.len();
+        if cap == 0 {
             return Err(None);
         }
-        let mask = self.mask();
+        let mask = cap - 1;
         let mut i = hash as usize & mask;
-        let mut first_free = None;
         loop {
             let slot = self.slots[i];
             match slot.string {
                 None => {
-                    if slot.hash == 0 {
-                        // Empty slot ends the probe chain.
-                        if first_free.is_none()
-                            && (self.len + self.tombstones + 1) * 4 <= self.slots.len() * 3
-                        {
-                            first_free = Some(i);
-                        }
-                        return Err(first_free);
-                    }
-                    if first_free.is_none() {
-                        first_free = Some(i);
-                    }
+                    return Err(if (self.len + 1) * 2 <= cap {
+                        Some(i)
+                    } else {
+                        None
+                    });
                 }
-                Some(s) if slot.hash == hash => match strings.get(s) {
-                    Ok(str_obj) => {
+                Some(s) if slot.hash == hash => {
+                    if let Ok(str_obj) = strings.get(s) {
                         if str_obj.as_bytes() == bytes {
                             return Ok(s);
                         }
                     }
-                    Err(_) => {
-                        self.slots[i] = Slot::TOMBSTONE;
-                        self.len -= 1;
-                        self.tombstones += 1;
-                        if first_free.is_none() {
-                            first_free = Some(i);
-                        }
-                    }
-                },
-                Some(s) if first_free.is_none() && !strings.contains(s) => {
-                    self.slots[i] = Slot::TOMBSTONE;
-                    self.len -= 1;
-                    self.tombstones += 1;
-                    first_free = Some(i);
                 }
                 Some(_) => {}
             }
@@ -206,7 +161,7 @@ impl StringTable {
     }
 
     /// Inserts `string` at `slot_idx` (returned by [`find_or_slot`](Self::find_or_slot)),
-    /// or purges and inserts if `slot_idx` is `None`.
+    /// or grows/purges and inserts if `slot_idx` is `None`.
     #[inline]
     pub(crate) fn insert_at(
         &mut self,
@@ -216,9 +171,6 @@ impl StringTable {
         strings: &Arena<LuaString>,
     ) {
         if let Some(i) = slot_idx {
-            if self.slots[i].hash != 0 {
-                self.tombstones -= 1;
-            }
             self.slots[i] = Slot::full(hash, string);
             self.len += 1;
         } else {
@@ -226,45 +178,67 @@ impl StringTable {
         }
     }
 
-    /// Adds `string`, whose hash is `hash`. The caller has checked with
-    /// [`find`](Self::find) that no equal string is interned, so the first
-    /// tombstone on the probe path can take it. `strings` is the heap's
-    /// string arena: when the table must be rebuilt, entries of freed
-    /// strings are dropped then (#86).
+    /// Adds `string`, whose hash is `hash`. The caller has checked that no
+    /// equal string is interned.
     pub(crate) fn insert(&mut self, hash: u32, string: Gc<LuaString>, strings: &Arena<LuaString>) {
-        // Keep entries plus tombstones at most 3/4 of the slots: rebuild
-        // without the stale entries, sized for the live ones.
-        if (self.len + self.tombstones + 1) * 4 > self.slots.len() * 3 {
+        if (self.len + 1) * 2 > self.slots.len() {
             self.purge(strings, 1);
         }
         let mask = self.mask();
         let mut i = hash as usize & mask;
-        loop {
-            let slot = self.slots[i];
-            match slot.string {
-                None => {
-                    if slot.hash != 0 {
-                        self.tombstones -= 1;
-                    }
-                    self.len += 1;
-                    break;
-                }
-                Some(s) if !strings.contains(s) => {
-                    // Reuse a freed string's slot in place (`self.len` is unchanged).
-                    break;
-                }
-                Some(_) => i = (i + 1) & mask,
-            }
+        while self.slots[i].string.is_some() {
+            i = (i + 1) & mask;
         }
         self.slots[i] = Slot::full(hash, string);
+        self.len += 1;
+    }
+
+    /// Removes `string` (with precomputed `hash`) using backward-shift
+    /// deletion so no tombstones are ever created. Called when a dead short
+    /// string is swept from the arena.
+    #[inline]
+    pub(crate) fn remove(&mut self, hash: u32, string: Gc<LuaString>) {
+        let cap = self.slots.len();
+        if cap == 0 {
+            return;
+        }
+        let mask = cap - 1;
+        let mut pos = hash as usize & mask;
+        loop {
+            match self.slots[pos].string {
+                None => return,
+                Some(s) if s == string => break,
+                Some(_) => pos = (pos + 1) & mask,
+            }
+        }
+        self.remove_at(pos, mask);
+    }
+
+    /// Backward-shift deletes the occupied slot at `pos`.
+    #[inline]
+    fn remove_at(&mut self, mut hole: usize, mask: usize) {
+        self.len -= 1;
+        let mut cur = (hole + 1) & mask;
+        loop {
+            let slot = self.slots[cur];
+            if slot.string.is_none() {
+                self.slots[hole] = Slot::EMPTY;
+                return;
+            }
+            let home = slot.hash as usize & mask;
+            if (hole.wrapping_sub(home) & mask) < (cur.wrapping_sub(home) & mask) {
+                self.slots[hole] = slot;
+                hole = cur;
+            }
+            cur = (cur + 1) & mask;
+        }
     }
 
     /// Re-inserts every entry into `capacity` empty slots (a power of two
-    /// that keeps the load factor at most 3/4), dropping the tombstones.
+    /// that keeps the load factor at most 1/2).
     fn rebuild(&mut self, capacity: usize) {
-        debug_assert!(capacity.is_power_of_two() && self.len * 4 <= capacity * 3);
+        debug_assert!(capacity.is_power_of_two() && self.len * 2 <= capacity);
         let old = core::mem::replace(&mut self.slots, vec![Slot::EMPTY; capacity]);
-        self.tombstones = 0;
         let mask = self.mask();
         for slot in old {
             if let Some(string) = slot.string {
@@ -277,67 +251,66 @@ impl StringTable {
         }
     }
 
-    /// Drops the entries of freed strings and rebuilds the table with a
-    /// capacity that keeps the live entries plus `extra` at most 3/8 full,
-    /// so it can grow before the next rebuild.
+    /// Drops any stale entries (defensive) and rebuilds the table with a
+    /// capacity that keeps the live entries plus `extra` at most 1/4 full.
     fn purge(&mut self, strings: &Arena<LuaString>, extra: usize) {
+        let mut live = 0;
         for slot in &mut self.slots {
             if let Some(s) = slot.string {
-                if !strings.contains(s) {
-                    *slot = Slot::TOMBSTONE;
-                    self.len -= 1;
-                    self.tombstones += 1;
+                if strings.contains(s) {
+                    live += 1;
+                } else {
+                    *slot = Slot::EMPTY;
                 }
             }
         }
+        self.len = live;
         let mut capacity = MIN_CAPACITY;
-        while (self.len + extra) * 8 > capacity * 3 {
+        while (self.len + extra) * 4 > capacity {
             capacity *= 2;
         }
         self.rebuild(capacity);
     }
 
     /// Shrinks the table at the end of a full or major collection if its
-    /// live entries fill less than an eighth of it (`checkSizes`), dropping
-    /// the entries of strings freed since the last rebuild. Minor
-    /// collections never walk the table (#86).
+    /// live entries fill less than an eighth of it (`checkSizes`).
     pub(crate) fn shrink_if_sparse(&mut self, strings: &Arena<LuaString>) {
         if self.slots.len() <= MIN_CAPACITY {
             return;
         }
-        let live = self
-            .slots
-            .iter()
-            .filter(|slot| slot.string.is_some_and(|s| strings.contains(s)))
-            .count();
-        if live * 8 < self.slots.len() {
+        if self.len * 8 < self.slots.len() {
             self.purge(strings, 0);
         }
     }
 
-    /// Keeps only the strings for which `keep` returns `true` (the
-    /// collector's hook for removing dead strings). Removed entries become
-    /// tombstones; the table is rebuilt only to shrink it when it has become
-    /// sparse (as `checkSizes` in the reference), not after every removal.
-    // The collector no longer walks the table (#86); tests still use it.
+    /// Keeps only the strings for which `keep` returns `true` (used by tests).
     #[cfg(test)]
     pub(crate) fn retain(&mut self, mut keep: impl FnMut(Gc<LuaString>) -> bool) {
-        for slot in &mut self.slots {
+        if self.slots.is_empty() {
+            return;
+        }
+        let mut kept = Vec::with_capacity(self.len);
+        for &slot in &self.slots {
             if let Some(s) = slot.string {
-                if !keep(s) {
-                    *slot = Slot::TOMBSTONE;
-                    self.len -= 1;
-                    self.tombstones += 1;
+                if keep(s) {
+                    kept.push(slot);
                 }
             }
         }
-        // Shrink while the table would be less than an eighth full.
+        self.len = kept.len();
         let mut capacity = self.slots.len();
-        while capacity > MIN_CAPACITY && self.len * 4 < capacity / 2 {
+        while capacity > MIN_CAPACITY && self.len * 8 < capacity {
             capacity /= 2;
         }
-        if capacity < self.slots.len() {
-            self.rebuild(capacity);
+        self.slots.clear();
+        self.slots.resize(capacity, Slot::EMPTY);
+        let mask = self.mask();
+        for slot in kept {
+            let mut i = slot.hash as usize & mask;
+            while self.slots[i].string.is_some() {
+                i = (i + 1) & mask;
+            }
+            self.slots[i] = slot;
         }
     }
 }
@@ -385,7 +358,7 @@ mod tests {
             .collect();
         assert_eq!(table.len(), 1000);
         assert!(table.capacity().is_power_of_two());
-        assert!(table.len() * 4 <= table.capacity() * 3);
+        assert!(table.len() * 2 <= table.capacity());
         for (i, &h) in handles.iter().enumerate() {
             let bytes = format!("s{i}");
             assert_eq!(
@@ -410,25 +383,27 @@ mod tests {
     }
 
     #[test]
-    fn retain_removes_and_keeps_probe_chains_intact() {
+    fn remove_keeps_probe_chains_intact() {
         let mut table = StringTable::default();
         let mut arena = Arena::new();
-        // Several strings with the same hash share one probe chain.
-        let hs: Vec<_> = (0..5u8)
+        // Several strings with the same hash share one probe chain, including
+        // wrap-around at the end of the table (`MIN_CAPACITY - 1`).
+        let hash = (MIN_CAPACITY - 2) as u32;
+        let hs: Vec<_> = (0..6u8)
             .map(|i| {
-                let h = arena.insert(LuaString::new(&[b'a' + i], 1));
-                table.insert(1, h, &arena);
+                let h = arena.insert(LuaString::new(&[b'a' + i], hash));
+                table.insert(hash, h, &arena);
                 h
             })
             .collect();
-        // Remove the head and the middle of the chain.
-        table.retain(|h| h != hs[0] && h != hs[2]);
-        assert_eq!(table.len(), 3);
-        assert_eq!(table.find(&arena, b"a", 1), None);
-        assert_eq!(table.find(&arena, b"c", 1), None);
+        table.remove(hash, hs[0]);
+        table.remove(hash, hs[2]);
+        assert_eq!(table.len(), 4);
+        assert_eq!(table.find(&arena, b"a", hash), None);
+        assert_eq!(table.find(&arena, b"c", hash), None);
         for (i, &h) in hs.iter().enumerate() {
             if i != 0 && i != 2 {
-                assert_eq!(table.find(&arena, &[b'a' + i as u8], 1), Some(h));
+                assert_eq!(table.find(&arena, &[b'a' + i as u8], hash), Some(h));
             }
         }
     }
@@ -457,67 +432,29 @@ mod tests {
         let mut table = StringTable::default();
         let mut arena = Arena::new();
         let old = intern(&mut table, &mut arena, b"gone");
-        // Freed without `retain` (a collector bug): the lookup must not
-        // return the stale handle.
+        // Freed without `remove`: the lookup must not return the stale handle.
         arena.remove(old).unwrap();
         assert_eq!(table.find(&arena, b"gone", hash_bytes(b"gone", 0)), None);
     }
 
     #[test]
-    fn removal_leaves_tombstones_that_keep_probing_intact() {
+    fn churn_without_growth_or_tombstones() {
         let mut table = StringTable::default();
         let mut arena = Arena::new();
-        let handles: Vec<_> = (0..64)
-            .map(|i| intern(&mut table, &mut arena, format!("t{i}").as_bytes()))
-            .collect();
-        let capacity = table.capacity();
-        // Remove every other string: no rebuild, the rest is still found.
-        table.retain(|h| handles.iter().position(|&x| x == h).unwrap() % 2 == 0);
-        assert_eq!((table.len(), table.tombstones), (32, 32));
-        assert_eq!(table.capacity(), capacity);
-        for (i, &h) in handles.iter().enumerate() {
-            let bytes = format!("t{i}");
-            let found = table.find(&arena, bytes.as_bytes(), hash_bytes(bytes.as_bytes(), 0));
-            assert_eq!(found, (i % 2 == 0).then_some(h), "t{i}");
-        }
-        // Re-interning a removed string reuses a tombstone (or an empty slot).
-        let before = table.len() + table.tombstones;
-        intern(&mut table, &mut arena, b"t1");
-        assert_eq!(table.len(), 33);
-        assert!(table.len() + table.tombstones <= before + 1);
-    }
-
-    #[test]
-    fn tombstones_trigger_a_rebuild_at_the_load_factor() {
-        let mut table = StringTable::default();
-        let mut arena = Arena::new();
-        // Churn: intern and remove many distinct strings. The table must
-        // not grow without bound, and tombstones never reach 3/4.
         for round in 0..50 {
+            let mut hs = Vec::new();
             for i in 0..40 {
-                intern(&mut table, &mut arena, format!("r{round}-{i}").as_bytes());
+                let s = format!("r{round}-{i}");
+                let hash = hash_bytes(s.as_bytes(), 0);
+                let h = intern(&mut table, &mut arena, s.as_bytes());
+                hs.push((hash, h));
             }
-            table.retain(|_| false);
+            for (hash, h) in hs {
+                table.remove(hash, h);
+                arena.remove(h).unwrap();
+            }
             assert_eq!(table.len(), 0);
-            assert!(table.tombstones * 4 <= table.capacity() * 3);
             assert_eq!(table.capacity(), MIN_CAPACITY);
         }
-    }
-
-    #[test]
-    fn sparse_table_shrinks_and_drops_tombstones() {
-        let mut table = StringTable::default();
-        let mut arena = Arena::new();
-        let handles: Vec<_> = (0..1000)
-            .map(|i| intern(&mut table, &mut arena, format!("s{i}").as_bytes()))
-            .collect();
-        let big = table.capacity();
-        let keep = handles[7];
-        table.retain(|h| h == keep);
-        assert!(table.capacity() < big);
-        assert_eq!((table.len(), table.tombstones), (1, 0));
-        let debug = format!("{table:?}");
-        assert!(debug.contains("len: 1, tombstones: 0"), "{debug}");
-        assert_eq!(table.find(&arena, b"s7", hash_bytes(b"s7", 0)), Some(keep));
     }
 }

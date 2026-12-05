@@ -49,10 +49,22 @@ pub(super) fn listing_ok(src: &str) -> String {
         Ok(block) => block,
         Err(err) => panic!("parse error for {src:?}: {err}"),
     };
-    match compile(&block, CHUNK) {
+    let ast_listing = match compile(&block, CHUNK) {
         Ok(proto) => listing(&proto),
         Err(err) => panic!("compile error for {src:?}: {err}"),
+    };
+    let direct_listing = match super::compile_chunk(src.as_bytes(), CHUNK, crate::parse::MAX_LEVELS)
+    {
+        Ok(proto) => listing(&proto),
+        Err(err) => panic!("direct compile error for {src:?}: {err}"),
+    };
+    if direct_listing != ast_listing {
+        panic!(
+            "direct compiler listing of {src:?} differs from AST compiler (- ast, + direct):\n{}",
+            line_diff(&ast_listing, &direct_listing)
+        );
     }
+    ast_listing
 }
 
 /// Parses `src`, which must be valid syntax, and returns the message of the

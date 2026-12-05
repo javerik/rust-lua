@@ -199,32 +199,116 @@ impl Heap {
         let mut freed_bytes = 0;
         let mut added_old1 = 0;
         let mut has_old1 = false;
-        for_each_arena!(self, |arena, _wrap| {
-            freed += arena.sweep_young_with(
-                |_, obj, color, age| {
-                    if color.is_white() {
-                        // Only a young object can be white here, and every
-                        // white object is dead: nothing was allocated
-                        // since the atomic phase flipped the white.
-                        debug_assert!(!age.is_old() && *color == white.other_white());
-                        return !age.is_old();
+        // Sweep tables with buffer recycling for small short-lived tables.
+        let pool = &mut self.table_pool;
+        freed += self.tables.sweep_young_with(
+            |_, obj, color, age| {
+                if color.is_white() {
+                    debug_assert!(!age.is_old() && *color == white.other_white());
+                    return !age.is_old();
+                }
+                if *age == Age::New {
+                    *color = white;
+                    *age = Age::Survival;
+                } else {
+                    debug_assert_ne!(*age, Age::Old1, "advanced in markold");
+                    *age = next_age(*age);
+                    if *age == Age::Old1 {
+                        added_old1 += object_bytes(obj);
+                        has_old1 = true;
                     }
-                    if *age == Age::New {
-                        *color = white;
-                        *age = Age::Survival;
-                    } else {
-                        debug_assert_ne!(*age, Age::Old1, "advanced in markold");
-                        *age = next_age(*age);
-                        if *age == Age::Old1 {
-                            added_old1 += object_bytes(obj);
-                            has_old1 = true;
+                }
+                false
+            },
+            |_, mut obj| {
+                freed_bytes += object_bytes(&obj);
+                pool.recycle(&mut obj);
+            },
+        );
+        // Sweep strings, unlinking freed short strings from the intern table.
+        let interned = &mut self.interned;
+        freed += self.strings.sweep_young_with(
+            |_, obj, color, age| {
+                if color.is_white() {
+                    debug_assert!(!age.is_old() && *color == white.other_white());
+                    return !age.is_old();
+                }
+                if *age == Age::New {
+                    *color = white;
+                    *age = Age::Survival;
+                } else {
+                    debug_assert_ne!(*age, Age::Old1, "advanced in markold");
+                    *age = next_age(*age);
+                    if *age == Age::Old1 {
+                        added_old1 += object_bytes(obj);
+                        has_old1 = true;
+                    }
+                }
+                false
+            },
+            |h, obj| {
+                freed_bytes += object_bytes(&obj);
+                if obj.kind() == crate::value::StringKind::Short {
+                    interned.remove(obj.hash(), h);
+                }
+            },
+        );
+        // Sweep threads, recycling short-lived coroutine allocations.
+        let thread_pool = &mut self.thread_pool;
+        freed += self.threads.sweep_young_with(
+            |_, obj, color, age| {
+                if color.is_white() {
+                    debug_assert!(!age.is_old() && *color == white.other_white());
+                    return !age.is_old();
+                }
+                if *age == Age::New {
+                    *color = white;
+                    *age = Age::Survival;
+                } else {
+                    debug_assert_ne!(*age, Age::Old1, "advanced in markold");
+                    *age = next_age(*age);
+                    if *age == Age::Old1 {
+                        added_old1 += object_bytes(obj);
+                        has_old1 = true;
+                    }
+                }
+                false
+            },
+            |_, obj| {
+                freed_bytes += object_bytes(&obj);
+                thread_pool.recycle(obj);
+            },
+        );
+        macro_rules! sweep_other_arena {
+            ($arena:expr) => {
+                freed += $arena.sweep_young_with(
+                    |_, obj, color, age| {
+                        if color.is_white() {
+                            debug_assert!(!age.is_old() && *color == white.other_white());
+                            return !age.is_old();
                         }
-                    }
-                    false
-                },
-                |obj| freed_bytes += object_bytes(obj),
-            );
-        });
+                        if *age == Age::New {
+                            *color = white;
+                            *age = Age::Survival;
+                        } else {
+                            debug_assert_ne!(*age, Age::Old1, "advanced in markold");
+                            *age = next_age(*age);
+                            if *age == Age::Old1 {
+                                added_old1 += object_bytes(obj);
+                                has_old1 = true;
+                            }
+                        }
+                        false
+                    },
+                    |_, obj| freed_bytes += object_bytes(&obj),
+                );
+            };
+        }
+        sweep_other_arena!(self.lua_functions);
+        sweep_other_arena!(self.rust_functions);
+        sweep_other_arena!(self.userdata);
+        sweep_other_arena!(self.protos);
+        sweep_other_arena!(self.upvalues);
         self.gc.has_old1 = has_old1;
         self.account_free(freed_bytes);
         #[cfg(test)]
@@ -250,25 +334,51 @@ impl Heap {
         let mut freed = 0;
         let mut freed_bytes = 0;
         let mut threads = alloc::vec::Vec::new();
-        for_each_arena!(self, |arena, wrap| {
-            freed += arena.sweep_with(
-                |h, _, color, age| {
-                    if color.is_white() {
-                        return true;
-                    }
-                    *age = Age::Old;
-                    let r = wrap(h);
-                    if matches!(r, GcRef::Thread(_)) {
-                        *color = Color::Gray;
-                        threads.push(r);
-                    } else {
-                        *color = Color::Black;
-                    }
-                    false
-                },
-                |obj| freed_bytes += object_bytes(obj),
-            );
-        });
+        let interned = &mut self.interned;
+        freed += self.strings.sweep_with(
+            |_, _, color, age| {
+                if color.is_white() {
+                    return true;
+                }
+                *age = Age::Old;
+                *color = Color::Black;
+                false
+            },
+            |h, obj| {
+                freed_bytes += object_bytes(&obj);
+                if obj.kind() == crate::value::StringKind::Short {
+                    interned.remove(obj.hash(), h);
+                }
+            },
+        );
+        macro_rules! sweep_to_old_arena {
+            ($arena:expr, $wrap:expr) => {
+                freed += $arena.sweep_with(
+                    |h, _, color, age| {
+                        if color.is_white() {
+                            return true;
+                        }
+                        *age = Age::Old;
+                        let r = $wrap(h);
+                        if matches!(r, GcRef::Thread(_)) {
+                            *color = Color::Gray;
+                            threads.push(r);
+                        } else {
+                            *color = Color::Black;
+                        }
+                        false
+                    },
+                    |_, obj| freed_bytes += object_bytes(&obj),
+                );
+            };
+        }
+        sweep_to_old_arena!(self.tables, GcRef::Table);
+        sweep_to_old_arena!(self.lua_functions, GcRef::LuaFunction);
+        sweep_to_old_arena!(self.rust_functions, GcRef::RustFunction);
+        sweep_to_old_arena!(self.userdata, GcRef::Userdata);
+        sweep_to_old_arena!(self.threads, GcRef::Thread);
+        sweep_to_old_arena!(self.protos, GcRef::Proto);
+        sweep_to_old_arena!(self.upvalues, GcRef::Upvalue);
         self.gc.gray_again.gray.extend(threads);
         self.account_free(freed_bytes);
         freed

@@ -383,7 +383,7 @@ dependencies = [
 
 [[package]]
 name = "rust-lua"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "jiff",
  "libm",
@@ -393,7 +393,7 @@ dependencies = [
 
 [[package]]
 name = "rust-lua-cli"
-version = "2.0.0"
+version = "2.0.1"
 dependencies = [
  "ctrlc",
  "rust-lua",

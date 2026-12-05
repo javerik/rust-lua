@@ -139,6 +139,8 @@
 mod code;
 #[cfg(feature = "compiler")]
 mod decl;
+#[cfg(feature = "compiler")]
+mod direct;
 pub mod dump;
 #[cfg(feature = "compiler")]
 mod expr;
@@ -244,8 +246,7 @@ pub(crate) fn compile_chunk(
     name: &[u8],
     max_levels: usize,
 ) -> Result<Proto, SyntaxError> {
-    let block = crate::parse::parse_with_limit(crate::lex::Lexer::new(source, name), max_levels)?;
-    compile(&block, name)
+    direct::compile_direct(source, name, max_levels)
 }
 
 /// Whether a chunk that starts with `first` is binary: its first byte is
@@ -278,6 +279,15 @@ pub(crate) fn prepare_file_source(bytes: &[u8]) -> Vec<u8> {
     }
 }
 
+/// Fast 32-bit filter tag for variable names: `(len << 8) | first_byte`.
+/// Stored inline in [`Vardesc`] so [`Compiler::searchvar`] rejects
+/// non-matching locals without dereferencing their heap byte buffers.
+#[cfg(feature = "compiler")]
+#[inline(always)]
+pub(super) fn name_tag(name: &[u8]) -> u32 {
+    ((name.len() as u32) << 8) | u32::from(name.first().copied().unwrap_or(0))
+}
+
 /// A variable declaration (`Vardesc`).
 #[cfg(feature = "compiler")]
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -289,6 +299,8 @@ struct Vardesc<'a> {
     /// The variable's index in [`Proto::locvars`], if it is in a register
     /// (`pidx`).
     pidx: u32,
+    /// Inline length + first-byte tag of `name` (`0` for `global *`).
+    name_tag: u32,
     /// The name; `None` for the collective declaration `global *`.
     name: Option<&'a [u8]>,
     /// The value of a compile-time constant (`k`).
@@ -369,6 +381,9 @@ struct FuncState<'a> {
     /// The number of instructions since the last absolute line
     /// (`iwthabs`).
     iwthabs: u8,
+    /// Cached upvalue index of `_ENV` when no local/global `_ENV` declaration
+    /// exists in the chunk.
+    env_upval: Option<u32>,
 }
 
 /// The compiler state: the parts of the reference `LexState` and `Dyndata`
@@ -390,6 +405,16 @@ struct Compiler<'a> {
     gotos: Vec<LabelDesc<'a>>,
     /// The active labels (`dyd->label`).
     labels: Vec<LabelDesc<'a>>,
+    /// Whether any declaration of `_ENV` or a `global` declaration has been
+    /// seen; while false, `_ENV` is guaranteed to be `main`'s upvalue 0.
+    has_env_decl: bool,
+    /// Recycled `blocks` vectors from closed functions.
+    free_blocks: Vec<Vec<BlockCnt>>,
+    /// Recycled `KCache` tables from closed functions.
+    free_kcache: Vec<kcache::KCache<'a>>,
+    /// Owned decoded strings (escaped short strings and long strings) used by
+    /// the single-pass compiler (`direct.rs`).
+    owned_strings: Vec<Rc<[u8]>>,
 }
 
 #[cfg(feature = "compiler")]
@@ -403,7 +428,20 @@ impl<'a> Compiler<'a> {
             actvar: Vec::with_capacity(32),
             gotos: Vec::new(),
             labels: Vec::new(),
+            has_env_decl: false,
+            free_blocks: Vec::new(),
+            free_kcache: Vec::new(),
+            owned_strings: Vec::new(),
         }
+    }
+
+    /// Interns a decoded owned string (from an escaped or long string literal)
+    /// and returns its index for [`code::ExpKind::KStrOwned`].
+    #[inline]
+    pub(super) fn intern_owned_str(&mut self, bytes: &[u8]) -> u32 {
+        let id = self.owned_strings.len() as u32;
+        self.owned_strings.push(Rc::from(bytes));
+        id
     }
 
     /// The function being compiled (`ls->fs`).
@@ -541,10 +579,15 @@ impl<'a> Compiler<'a> {
         let mut f = Proto::new(Some(Rc::clone(&self.source)));
         f.linedefined = linedefined;
         f.maxstacksize = 2; // registers 0/1 are always valid
+        let blocks = self
+            .free_blocks
+            .pop()
+            .unwrap_or_else(|| Vec::with_capacity(4));
+        let kcache = self.free_kcache.pop().unwrap_or_default();
         self.funcs.push(FuncState {
             f,
-            blocks: Vec::with_capacity(4),
-            kcache: kcache::KCache::default(),
+            blocks,
+            kcache,
             lasttarget: 0,
             firstlocal: self.actvar.len(),
             firstlabel: self.labels.len(),
@@ -553,6 +596,7 @@ impl<'a> Compiler<'a> {
             needclose: false,
             previousline: linedefined as i32,
             iwthabs: 0,
+            env_upval: None,
         });
         self.enterblock(0);
     }
@@ -574,7 +618,15 @@ impl<'a> Compiler<'a> {
         self.leaveblock()?;
         debug_assert!(self.fs().blocks.is_empty());
         self.finish()?;
-        let fs = self.funcs.pop().expect("no function to close");
+        let mut fs = self.funcs.pop().expect("no function to close");
+        if self.free_blocks.len() < 8 {
+            fs.blocks.clear();
+            self.free_blocks.push(fs.blocks);
+        }
+        if self.free_kcache.len() < 8 {
+            fs.kcache.clear();
+            self.free_kcache.push(fs.kcache);
+        }
         Ok(fs.f)
     }
 

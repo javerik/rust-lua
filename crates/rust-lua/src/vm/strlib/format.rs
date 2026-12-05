@@ -13,8 +13,24 @@ use crate::value::{LuaString, Value};
 /// the VM stack across `luaL_tolstring` calls; the output owns only bytes,
 /// so metamethod calls and collections cannot invalidate the buffer.
 pub(super) fn format(state: &mut State) -> Result<usize, LuaError> {
-    let source = state.check_string(1)?;
-    let mut out = Vec::new();
+    // Keep short format strings on the stack to avoid a per-call Vec allocation.
+    let mut src_stack = [0u8; 64];
+    let src_owned: Vec<u8>;
+    let source: &[u8] = if let Value::String(h) = state.arg(1) {
+        let bytes = state.heap.get(h)?.as_bytes();
+        if bytes.len() <= src_stack.len() {
+            let len = bytes.len();
+            src_stack[..len].copy_from_slice(bytes);
+            &src_stack[..len]
+        } else {
+            src_owned = bytes.to_vec();
+            &src_owned
+        }
+    } else {
+        src_owned = state.check_string(1)?;
+        &src_owned
+    };
+    let mut out = Vec::with_capacity(source.len().saturating_add(32));
     let mut pos = 0;
     let mut arg = 1;
     while pos < source.len() {
@@ -33,13 +49,13 @@ pub(super) fn format(state: &mut State) -> Result<usize, LuaError> {
         if state.arg_missing(arg) {
             return Err(state.arg_error(arg, b"no value"));
         }
-        let (form, next) = getformat(state, &source, pos)?;
+        let (form_buf, form_len, next) = getformat(state, source, pos)?;
         pos = next;
-        format_item(state, &mut out, &form, arg)?;
+        format_item(state, &mut out, &form_buf[..form_len], arg)?;
         state.check_memory(core::mem::size_of::<LuaString>().saturating_add(out.len()))?;
     }
     state.check_memory(core::mem::size_of::<LuaString>().saturating_add(out.len()))?;
-    let result = state.string_value(&out);
+    let result = state.string_value_owned(out);
     state.push(result)?;
     Ok(1)
 }
@@ -50,7 +66,7 @@ fn getformat(
     state: &mut State,
     source: &[u8],
     mut pos: usize,
-) -> Result<(Vec<u8>, usize), LuaError> {
+) -> Result<([u8; 24], usize, usize), LuaError> {
     let start = pos;
     while source
         .get(pos)
@@ -59,16 +75,20 @@ fn getformat(
         pos += 1;
     }
     // `getformat`: the span plus its final conversion must be < 22.
-    if pos - start + 1 >= 22 {
+    let span = pos - start;
+    if span + 1 >= 22 {
         return Err(state.l_error(b"invalid format (too long)"));
     }
     let conv = source.get(pos).copied().unwrap_or(0);
-    let mut form = alloc::vec![b'%'];
-    form.extend_from_slice(&source[start..pos]);
+    let mut form = [0u8; 24];
+    form[0] = b'%';
+    form[1..1 + span].copy_from_slice(&source[start..pos]);
+    let mut len = 1 + span;
     if conv != 0 {
-        form.push(conv);
+        form[len] = conv;
+        len += 1;
     }
-    Ok((form, pos + 1))
+    Ok((form, len, pos + 1))
 }
 
 /// Dispatch re-entrant conversions without keeping the numeric formatter's
@@ -145,20 +165,21 @@ fn format_string(
     form: &[u8],
     arg: usize,
 ) -> Result<(), LuaError> {
-    let mut field = Vec::new();
-    state.push_tostring(&mut field, state.arg(arg))?;
+    let val = state.arg(arg);
     if form.len() == 2 {
-        out.extend_from_slice(&field);
-    } else {
-        if field.contains(&0) {
-            return Err(state.arg_error(arg, b"string contains zeros"));
-        }
-        let opt = checkformat(state, form, b"-", true)?;
-        if let Some(precision) = opt.precision {
-            field.truncate(precision);
-        }
-        opt.push_field(out, &field, 0);
+        state.push_tostring(out, val)?;
+        return Ok(());
     }
+    let mut field = Vec::new();
+    state.push_tostring(&mut field, val)?;
+    if field.contains(&0) {
+        return Err(state.arg_error(arg, b"string contains zeros"));
+    }
+    let opt = checkformat(state, form, b"-", true)?;
+    if let Some(precision) = opt.precision {
+        field.truncate(precision);
+    }
+    opt.push_field(out, &field, 0);
     Ok(())
 }
 

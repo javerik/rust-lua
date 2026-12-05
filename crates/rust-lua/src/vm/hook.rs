@@ -180,7 +180,7 @@ impl State {
         if let Some(caller) = ci.checked_sub(1) {
             let frame = self.thread.frames[caller];
             if frame.is_lua() {
-                self.thread.hooks.oldpc = frame.savedpc.saturating_sub(1) as u32;
+                self.thread.hooks.oldpc = frame.savedpc.saturating_sub(1);
             }
         }
         Ok(())
@@ -221,7 +221,7 @@ impl State {
     ) -> Result<bool, LuaError> {
         if self.interrupt.load(Ordering::Relaxed) && !self.thread.hooks.in_hook {
             self.interrupt.store(false, Ordering::Relaxed);
-            self.thread.frames[ci].savedpc = pc + 1;
+            self.thread.frames[ci].savedpc = (pc + 1) as u32;
             if !is_it(code[pc]) {
                 self.thread.top = self.thread.frames[ci].top; // correct the top
             }
@@ -232,7 +232,7 @@ impl State {
             return Ok(false); // no hooks: don't stop again
         }
         // The reference is always the next instruction.
-        self.thread.frames[ci].savedpc = pc + 1;
+        self.thread.frames[ci].savedpc = (pc + 1) as u32;
         let hooks = &mut self.thread.hooks;
         let counthook = mask & MASKCOUNT != 0 && {
             hooks.count -= 1;

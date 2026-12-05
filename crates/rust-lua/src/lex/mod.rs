@@ -13,6 +13,7 @@ mod token;
 use alloc::vec::Vec;
 
 pub use error::SyntaxError;
+pub(crate) use token::RawToken;
 pub use token::Token;
 
 use crate::chunkid::chunk_id;
@@ -56,8 +57,14 @@ pub struct Lexer<'a> {
     line: u32,
     /// The chunk name, formatted for messages.
     chunk: Vec<u8>,
-    /// Text of the token being read (`ls->buff` in the reference).
+    /// Text of the token being read (`ls->buff` in the reference), used only
+    /// when a token cannot be represented as a raw slice of `src` (escaped
+    /// strings, long strings, or `.`-prefixed numerals).
     buf: Vec<u8>,
+    /// Raw source range of the last token when `use_buf` is false.
+    last_span: core::ops::Range<usize>,
+    /// Whether `token_text` lives in `buf` (`true`) or `src[last_span]` (`false`).
+    use_buf: bool,
     global_reserved: bool,
 }
 
@@ -70,7 +77,9 @@ impl<'a> Lexer<'a> {
             pos: 0,
             line: 1,
             chunk: chunk_id(chunkname),
-            buf: Vec::with_capacity(128),
+            buf: Vec::new(),
+            last_span: 0..0,
+            use_buf: false,
             global_reserved: false,
         }
     }
@@ -94,7 +103,11 @@ impl<'a> Lexer<'a> {
     /// lexer: the name, the numeral, or the string with its delimiters (and
     /// with escapes already decoded).
     pub fn token_text(&self) -> &[u8] {
-        &self.buf
+        if self.use_buf {
+            &self.buf
+        } else {
+            &self.src[self.last_span.clone()]
+        }
     }
 
     /// How a message shows `token` after `near` (`txtToken` in the reference).
@@ -123,13 +136,50 @@ impl<'a> Lexer<'a> {
         SyntaxError::new(&self.chunk, line, msg, None)
     }
 
+    /// Returns the decoded bytes of a [`RawToken::StrOwned`] produced by the
+    /// most recent [`next_raw_token`](Self::next_raw_token) call.
+    #[inline]
+    pub(crate) fn decoded_str(&self, trim: usize) -> &[u8] {
+        &self.buf[trim..self.buf.len() - trim]
+    }
+
+    /// How a message shows a [`RawToken`] after `near` (`txtToken`).
+    #[cold]
+    pub(crate) fn near_raw(&self, token: RawToken<'_>) -> Vec<u8> {
+        match token {
+            RawToken::Name(_)
+            | RawToken::StrBorrowed(_)
+            | RawToken::StrOwned(_)
+            | RawToken::Int(_)
+            | RawToken::Float(_) => self.quoted_text(),
+            other => other.describe(),
+        }
+    }
+
+    /// Builds a syntax error at the current line with a [`RawToken`] after
+    /// `near` (`luaX_syntaxerror`).
+    #[cold]
+    pub(crate) fn syntax_error_raw(&self, msg: &[u8], near: Option<RawToken<'_>>) -> SyntaxError {
+        let near = near.map(|token| self.near_raw(token));
+        SyntaxError::new(&self.chunk, self.line, msg, near.as_deref())
+    }
+
     /// Reads the next token. After the end of the chunk it keeps returning
     /// [`Token::Eof`].
     pub fn next_token(&mut self) -> Result<Token, SyntaxError> {
-        self.buf.clear();
+        let raw = self.next_raw_token()?;
+        Ok(raw.into_token(&self.buf))
+    }
+
+    /// Reads the next token without allocating for identifiers or plain
+    /// unescaped short strings. After the end of the chunk it keeps returning
+    /// [`RawToken::Eof`].
+    pub(crate) fn next_raw_token(&mut self) -> Result<RawToken<'a>, SyntaxError> {
+        self.use_buf = false;
+        self.last_span = 0..0;
         loop {
-            let Some(c) = self.current() else {
-                return Ok(Token::Eof);
+            let Some(&c) = self.src.get(self.pos) else {
+                return Ok(RawToken::Eof);
             };
             match c {
                 b'\n' | b'\r' => self.inc_line()?,
@@ -142,19 +192,23 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'-' => {
-                    self.advance();
+                    self.pos += 1;
                     if self.current() != Some(b'-') {
-                        return Ok(Token::Minus);
+                        return Ok(RawToken::Minus);
                     }
-                    self.advance();
+                    self.pos += 1;
                     if self.current() == Some(b'[') {
+                        self.buf.clear();
+                        self.use_buf = true;
                         let sep = self.skip_sep();
                         self.buf.clear();
                         if sep >= 2 {
                             self.read_long_string(false, sep)?;
                             self.buf.clear();
+                            self.use_buf = false;
                             continue;
                         }
+                        self.use_buf = false;
                     }
                     // Short comment.
                     let rem = &self.src[self.pos..];
@@ -165,55 +219,59 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 b'[' => {
+                    self.buf.clear();
+                    self.use_buf = true;
                     let sep = self.skip_sep();
                     if sep >= 2 {
-                        return self.read_long_string(true, sep).map(Token::String);
+                        self.read_long_string(true, sep)?;
+                        return Ok(RawToken::StrOwned(sep));
                     }
                     if sep == 0 {
                         return Err(self.error(b"invalid long string delimiter", Near::Text));
                     }
-                    return Ok(Token::LBracket);
+                    return Ok(RawToken::LBracket);
                 }
-                b'=' => return Ok(self.one_or_two(b'=', Token::Eq, Token::Assign)),
+                b'=' => return Ok(self.one_or_two(b'=', RawToken::Eq, RawToken::Assign)),
                 b'<' => {
-                    self.advance();
+                    self.pos += 1;
                     return Ok(if self.check_next1(b'=') {
-                        Token::Le
+                        RawToken::Le
                     } else if self.check_next1(b'<') {
-                        Token::Shl
+                        RawToken::Shl
                     } else {
-                        Token::Lt
+                        RawToken::Lt
                     });
                 }
                 b'>' => {
-                    self.advance();
+                    self.pos += 1;
                     return Ok(if self.check_next1(b'=') {
-                        Token::Ge
+                        RawToken::Ge
                     } else if self.check_next1(b'>') {
-                        Token::Shr
+                        RawToken::Shr
                     } else {
-                        Token::Gt
+                        RawToken::Gt
                     });
                 }
-                b'/' => return Ok(self.one_or_two(b'/', Token::IDiv, Token::Slash)),
-                b'~' => return Ok(self.one_or_two(b'=', Token::Ne, Token::Tilde)),
-                b':' => return Ok(self.one_or_two(b':', Token::DbColon, Token::Colon)),
-                b'"' | b'\'' => return self.read_string(c).map(Token::String),
+                b'/' => return Ok(self.one_or_two(b'/', RawToken::IDiv, RawToken::Slash)),
+                b'~' => return Ok(self.one_or_two(b'=', RawToken::Ne, RawToken::Tilde)),
+                b':' => return Ok(self.one_or_two(b':', RawToken::DbColon, RawToken::Colon)),
+                b'"' | b'\'' => return self.read_string(c),
                 b'.' => {
-                    self.save_and_next();
+                    let dot_pos = self.pos;
+                    self.pos += 1;
                     if self.check_next1(b'.') {
                         return Ok(if self.check_next1(b'.') {
-                            Token::Dots
+                            RawToken::Dots
                         } else {
-                            Token::Concat
+                            RawToken::Concat
                         });
                     }
                     if !self.current().is_some_and(|c| c.is_ascii_digit()) {
-                        return Ok(Token::Dot);
+                        return Ok(RawToken::Dot);
                     }
-                    return self.read_numeral();
+                    return self.read_numeral(dot_pos);
                 }
-                b'0'..=b'9' => return self.read_numeral(),
+                b'0'..=b'9' => return self.read_numeral(self.pos),
                 _ if is_alpha(c) => {
                     let start = self.pos;
                     self.pos += 1;
@@ -221,20 +279,20 @@ impl<'a> Lexer<'a> {
                         self.pos += 1;
                     }
                     let ident = &self.src[start..self.pos];
-                    match Token::keyword(ident) {
-                        Some(Token::Global) if !self.global_reserved => {
-                            self.buf.extend_from_slice(ident);
-                            return Ok(Token::Name(ident.to_vec()));
+                    match RawToken::keyword(ident) {
+                        Some(RawToken::Global) if !self.global_reserved => {
+                            self.last_span = start..self.pos;
+                            return Ok(RawToken::Name(ident));
                         }
                         Some(keyword) => return Ok(keyword),
                         None => {
-                            self.buf.extend_from_slice(ident);
-                            return Ok(Token::Name(ident.to_vec()));
+                            self.last_span = start..self.pos;
+                            return Ok(RawToken::Name(ident));
                         }
                     }
                 }
                 _ => {
-                    self.advance();
+                    self.pos += 1;
                     return Ok(single_char_token(c));
                 }
             }
@@ -273,21 +331,18 @@ impl<'a> Lexer<'a> {
 
     /// For `x` or `xy` tokens, with the current byte being `x`.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn one_or_two(&mut self, second: u8, two: Token, one: Token) -> Token {
+    fn one_or_two(&mut self, second: u8, two: RawToken<'a>, one: RawToken<'a>) -> RawToken<'a> {
         self.advance();
         if self.check_next1(second) { two } else { one }
     }
 
     fn quoted_text(&self) -> Vec<u8> {
+        let text = self.token_text();
         // The reference prints the buffer as a C string: it ends at a NUL.
-        let end = self
-            .buf
-            .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(self.buf.len());
+        let end = text.iter().position(|&c| c == 0).unwrap_or(text.len());
         let mut out = Vec::with_capacity(end + 2);
         out.push(b'\'');
-        out.extend_from_slice(&self.buf[..end]);
+        out.extend_from_slice(&text[..end]);
         out.push(b'\'');
         out
     }
@@ -315,18 +370,36 @@ impl<'a> Lexer<'a> {
         Ok(())
     }
 
-    /// Reads a numeral. Like the reference, it accepts roughly
-    /// `%d(%x|%.|([Ee][+-]?))*` or `0[Xx](%x|%.|([Pp][+-]?))*` and lets the
-    /// conversion reject malformed ones. The caller may have saved a `.`.
-    fn read_numeral(&mut self) -> Result<Token, SyntaxError> {
-        let start = self.pos;
-        let first = self.current();
-        self.advance();
+    /// Reads a numeral starting at `token_start` (which may precede `self.pos`
+    /// by 1 if a leading `.` was already consumed).
+    fn read_numeral(&mut self, token_start: usize) -> Result<RawToken<'a>, SyntaxError> {
+        let first = self.src[self.pos];
         let mut is_hex = false;
-        if first == Some(b'0')
-            && self.pos < self.src.len()
-            && matches!(self.src[self.pos], b'x' | b'X')
-        {
+        // Fast path for plain decimal integers (e.g. `0`, `1`, `42`, `1000`).
+        if token_start == self.pos {
+            let mut p = self.pos;
+            let mut val: u64 = 0;
+            let mut digits = 0usize;
+            while p < self.src.len() {
+                let b = self.src[p];
+                if b.is_ascii_digit() {
+                    val = val.wrapping_mul(10).wrapping_add(u64::from(b - b'0'));
+                    digits += 1;
+                    p += 1;
+                } else {
+                    break;
+                }
+            }
+            if digits <= 18
+                && (p == self.src.len() || (!is_alnum(self.src[p]) && self.src[p] != b'.'))
+            {
+                self.pos = p;
+                self.last_span = token_start..p;
+                return Ok(RawToken::Int(val as i64));
+            }
+        }
+        self.pos += 1;
+        if first == b'0' && self.pos < self.src.len() && matches!(self.src[self.pos], b'x' | b'X') {
             is_hex = true;
             self.pos += 1;
         }
@@ -347,10 +420,10 @@ impl<'a> Lexer<'a> {
         if self.pos < self.src.len() && is_alpha(self.src[self.pos]) {
             self.pos += 1;
         }
-        self.buf.extend_from_slice(&self.src[start..self.pos]);
-        match str_to_number(&self.buf) {
-            Some(Number::Int(i)) => Ok(Token::Int(i)),
-            Some(Number::Float(f)) => Ok(Token::Float(f)),
+        self.last_span = token_start..self.pos;
+        match str_to_number(&self.src[token_start..self.pos]) {
+            Some(Number::Int(i)) => Ok(RawToken::Int(i)),
+            Some(Number::Float(f)) => Ok(RawToken::Float(f)),
             None => Err(self.error(b"malformed number", Near::Text)),
         }
     }
@@ -376,8 +449,9 @@ impl<'a> Lexer<'a> {
     }
 
     /// Reads a long string (or a long comment, if `!is_string`) after its
-    /// opening `[=*`. Returns the contents (empty for a comment).
-    fn read_long_string(&mut self, is_string: bool, sep: usize) -> Result<Vec<u8>, SyntaxError> {
+    /// opening `[=*`. For a string, the delimited contents are left in
+    /// `self.buf` (with `sep` bytes of opening/closing delimiters at each end).
+    fn read_long_string(&mut self, is_string: bool, sep: usize) -> Result<(), SyntaxError> {
         let start_line = self.line;
         self.save_and_next(); // second '['
         if matches!(self.current(), Some(b'\n' | b'\r')) {
@@ -408,19 +482,22 @@ impl<'a> Lexer<'a> {
                     }
                 }
                 Some(_) => {
+                    let start = self.pos;
+                    self.pos += 1;
+                    while self.pos < self.src.len() {
+                        let b = self.src[self.pos];
+                        if b == b']' || b == b'\n' || b == b'\r' {
+                            break;
+                        }
+                        self.pos += 1;
+                    }
                     if is_string {
-                        self.save_and_next();
-                    } else {
-                        self.advance();
+                        self.buf.extend_from_slice(&self.src[start..self.pos]);
                     }
                 }
             }
         }
-        if is_string {
-            Ok(self.buf[sep..self.buf.len() - sep].to_vec())
-        } else {
-            Ok(Vec::new())
-        }
+        Ok(())
     }
 
     /// Fails with `msg` (near the escape read so far) unless `ok`.
@@ -488,9 +565,28 @@ impl<'a> Lexer<'a> {
         Ok(r as u8)
     }
 
-    /// Reads a short string delimited by `delim`. Returns its contents.
-    fn read_string(&mut self, delim: u8) -> Result<Vec<u8>, SyntaxError> {
-        self.save_and_next(); // keep the delimiter for error messages
+    /// Reads a short string delimited by `delim`. Plain strings borrow directly
+    /// from `self.src`; escaped strings are decoded into `self.buf`.
+    fn read_string(&mut self, delim: u8) -> Result<RawToken<'a>, SyntaxError> {
+        let quote_start = self.pos;
+        let mut p = quote_start + 1;
+        // Fast path for the common case: a plain string with no escape sequences.
+        while p < self.src.len() {
+            let b = self.src[p];
+            if b == delim {
+                self.pos = p + 1;
+                self.last_span = quote_start..p + 1;
+                return Ok(RawToken::StrBorrowed(&self.src[quote_start + 1..p]));
+            }
+            if b == b'\\' || b == b'\n' || b == b'\r' {
+                break;
+            }
+            p += 1;
+        }
+        self.buf.clear();
+        self.use_buf = true;
+        self.buf.extend_from_slice(&self.src[quote_start..p]);
+        self.pos = p;
         loop {
             let c = match self.current() {
                 None => return Err(self.error(b"unfinished string", Near::Eof)),
@@ -565,7 +661,7 @@ impl<'a> Lexer<'a> {
             }
         }
         self.save_and_next(); // closing delimiter
-        Ok(self.buf[1..self.buf.len() - 1].to_vec())
+        Ok(RawToken::StrOwned(1))
     }
 }
 
@@ -616,23 +712,23 @@ const fn hex_value(c: u8) -> Option<u8> {
     }
 }
 
-fn single_char_token(c: u8) -> Token {
+fn single_char_token<'a>(c: u8) -> RawToken<'a> {
     match c {
-        b'+' => Token::Plus,
-        b'*' => Token::Star,
-        b'%' => Token::Percent,
-        b'^' => Token::Caret,
-        b'#' => Token::Hash,
-        b'&' => Token::Amp,
-        b'|' => Token::Pipe,
-        b'(' => Token::LParen,
-        b')' => Token::RParen,
-        b'{' => Token::LBrace,
-        b'}' => Token::RBrace,
-        b']' => Token::RBracket,
-        b';' => Token::Semi,
-        b',' => Token::Comma,
-        other => Token::Other(other),
+        b'+' => RawToken::Plus,
+        b'*' => RawToken::Star,
+        b'%' => RawToken::Percent,
+        b'^' => RawToken::Caret,
+        b'#' => RawToken::Hash,
+        b'&' => RawToken::Amp,
+        b'|' => RawToken::Pipe,
+        b'(' => RawToken::LParen,
+        b')' => RawToken::RParen,
+        b'{' => RawToken::LBrace,
+        b'}' => RawToken::RBrace,
+        b']' => RawToken::RBracket,
+        b';' => RawToken::Semi,
+        b',' => RawToken::Comma,
+        other => RawToken::Other(other),
     }
 }
 

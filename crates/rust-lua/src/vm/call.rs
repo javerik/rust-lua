@@ -12,7 +12,12 @@ impl State {
     /// `genmoveresults`). `wanted` is -1 for all results. The top is then
     /// after the last result.
     #[inline]
-    fn move_results(&mut self, res: usize, nres: usize, wanted: i32) -> Result<(), LuaError> {
+    pub(super) fn move_results(
+        &mut self,
+        res: usize,
+        nres: usize,
+        wanted: i32,
+    ) -> Result<(), LuaError> {
         let th = &mut self.thread;
         match wanted {
             0 => th.top = res,
@@ -47,17 +52,18 @@ impl State {
         }
         let (func, nresults) = {
             let frame = &self.thread.frames[ci];
-            (frame.func, frame.nresults)
+            (frame.func, i32::from(frame.nresults))
         };
         self.move_results(func, nres, nresults)?;
         self.thread.frames.truncate(ci);
+        self.thread.clear_cont_from(ci);
         Ok(())
     }
 
     /// The `__call` metamethod of the value at `func`, inserted as the
     /// function to call (`tryfuncTM`). Returns `status` with the `__call`
     /// count incremented.
-    fn try_func_tm(&mut self, func: usize, status: u32) -> Result<u32, LuaError> {
+    fn try_func_tm(&mut self, func: usize, status: u16) -> Result<u16, LuaError> {
         let f = self.thread.stack[func];
         let tm = self.get_tm(f, crate::compile::opcodes::TagMethod::Call)?;
         if tm.is_nil() {
@@ -73,11 +79,71 @@ impl State {
         Ok(status + cist::CCMT_ONE)
     }
 
+    /// Fast path for calling a Rust function from unhooked `exec_fast`
+    /// (`FastExit::RustCall`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn precall_rust_fast(
+        &mut self,
+        h: crate::heap::Gc<crate::value::RustFunction>,
+        func: usize,
+        nresults: i32,
+        status: u16,
+    ) -> Result<(), LuaError> {
+        let (f, has_closure) = {
+            let function = self.heap.get(h)?;
+            (function.func, function.closure.is_some())
+        };
+        let top = self.thread.top;
+        if self.thread.stack.len() <= top + LUA_MINSTACK + super::stack::EXTRA_STACK {
+            self.grow_stack(LUA_MINSTACK)?;
+        }
+        let ci = self.thread.frames.len();
+        self.thread.push_frame(CallInfo::rust(
+            func,
+            top + LUA_MINSTACK,
+            nresults,
+            status | cist::C,
+        ));
+        self.check_gc()?;
+        let n = if has_closure {
+            let closure = self.heap.get(h)?.closure.clone().unwrap();
+            closure(self)?
+        } else {
+            f(self)?
+        };
+        let th = &mut *self.thread;
+        if th.hooks.mask == 0 && th.continuations.is_empty() {
+            if nresults == 1 && n == 1 {
+                th.stack[func] = th.stack[th.top - 1];
+                th.top = func + 1;
+                th.frames.truncate(ci);
+                return Ok(());
+            } else if nresults == 2 && n == 2 {
+                let first = th.top - 2;
+                th.stack[func] = th.stack[first];
+                th.stack[func + 1] = th.stack[first + 1];
+                th.top = func + 2;
+                th.frames.truncate(ci);
+                return Ok(());
+            } else if nresults == 0 {
+                th.top = func;
+                th.frames.truncate(ci);
+                return Ok(());
+            }
+        }
+        self.poscall(ci, n)
+    }
+
     /// Calls the Rust function at `func` with the arguments above it
     /// (`precallC`). Returns the number of results, which `poscall` has
     /// moved to `func`.
     #[cfg_attr(not(debug_assertions), inline(always))]
-    fn precall_rust(&mut self, func: usize, nresults: i32, status: u32) -> Result<usize, LuaError> {
+    pub(super) fn precall_rust(
+        &mut self,
+        func: usize,
+        nresults: i32,
+        status: u16,
+    ) -> Result<usize, LuaError> {
         let Value::RustFunction(h) = self.thread.stack[func] else {
             unreachable!("precall_rust on a value that is not a Rust function")
         };
@@ -138,7 +204,7 @@ impl State {
                     let fsize = usize::from(p.maxstacksize);
                     let nfixparams = usize::from(p.numparams);
                     self.check_stack(fsize)?;
-                    let th = &mut self.thread;
+                    let th = &mut *self.thread;
                     let narg = th.top - func - 1;
                     th.push_frame(CallInfo::lua(func, func + 1 + fsize, nresults, status));
                     if narg < nfixparams {
@@ -179,7 +245,7 @@ impl State {
                     let fsize = usize::from(p.maxstacksize);
                     let nfixparams = usize::from(p.numparams);
                     self.check_stack(fsize.saturating_sub(delta))?;
-                    let th = &mut self.thread;
+                    let th = &mut *self.thread;
                     let frame = &mut th.frames[ci];
                     frame.func -= delta; // restore `func` (if vararg)
                     let new_func = frame.func;
@@ -240,7 +306,7 @@ impl State {
     /// `LUAI_MAXCCALLS / 10 * 11` for multiples of 10 and preserving 10%
     /// headroom for every limit in `20..=200`).
     #[cold]
-    fn check_cstack(&mut self) -> Result<(), LuaError> {
+    pub(super) fn check_cstack(&mut self) -> Result<(), LuaError> {
         let limit = self.max_c_calls;
         if self.thread.n_ccalls == limit {
             Err(self.runerror("C stack overflow"))
@@ -275,7 +341,7 @@ impl State {
         } else {
             self.thread.frames[ci].nextraargs = nextra as u32;
             self.check_stack(usize::from(proto.maxstacksize) + 1)?;
-            let th = &mut self.thread;
+            let th = &mut *self.thread;
             // Copy the function and the fixed parameters above the extra
             // arguments, erasing the originals.
             th.stack[th.top] = th.stack[func];
@@ -303,7 +369,7 @@ impl State {
             .ok_or_else(|| self.memory_error())?;
         self.check_memory(needed)?;
         let t = self.heap.alloc(Table::with_capacity(n, 1));
-        let th = &mut self.thread;
+        let th = &mut *self.thread;
         th.stack[th.top] = Value::Table(t);
         th.top += 1;
         let key = Value::String(self.heap.new_string(b"n"));

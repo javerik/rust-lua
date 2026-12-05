@@ -99,7 +99,7 @@ fn temp_dir() -> PathBuf {
 }
 
 /// The version line, which `-v`, `-i` and the interactive mode print.
-const VERSION: &str = "rust-lua 2.0.0 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
+const VERSION: &str = "rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
 
 /// The usage message of `print_usage` with `rust-lua` as the program name.
 const USAGE: &str = "usage: rust-lua [options] [script [args]]

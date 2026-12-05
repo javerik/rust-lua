@@ -10,10 +10,11 @@ embeddable library crate and a `lua`-compatible command-line interpreter with a 
   the source `compiler` (`default = ["std", "libs", "compiler"]`; the base library is always
   compiled in).
 - **Conformant**: passes the [official Lua 5.5.1 test suite](https://www.lua.org/tests/).
+- **Fast**: **0.97x** geometric mean wall-clock time against reference Lua 5.5.1 across the 12-workload benchmark suite (see [Benchmarks](#benchmarks)).
 
 ## Status
 
-**2.0.0** — a complete Lua 5.5.1 interpreter. The `rust-lua` CLI passes the
+**2.0.1** — a complete Lua 5.5.1 interpreter. The `rust-lua` CLI passes the
 [official Lua 5.5.1 test suite](https://www.lua.org/tests/) (`all.lua` and every file on its own);
 only the parts that load the suite's C library are skipped, because rust-lua cannot load C modules
 (see `tests/lua-5.5/skip.txt`). The known, intentional differences from the reference are listed in
@@ -105,7 +106,7 @@ on a single core in a privileged mode — the assumption the `esp-hal` crates ma
 ## Usage
 
 ```sh
-cargo run -p rust-lua-cli -- -v                       # rust-lua 2.0.0 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio
+cargo run -p rust-lua-cli -- -v                       # rust-lua 2.0.1 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio
 cargo run -p rust-lua-cli -- script.lua a b           # runs a script with arguments
 cargo run -p rust-lua-cli -- -e 'print(6 * 7)'        # runs a statement
 cargo run -p rust-lua-cli -- -i                       # starts the REPL
@@ -191,6 +192,8 @@ the timeout writes no profile and is reported as failing, as without coverage.
 
 ### Benchmarks
 
+![rust-lua 2.0.1 vs. reference Lua 5.5.1 benchmark comparison](docs/benchmarks.svg)
+
 ```sh
 cargo xtask bench                      # every workload, 5 timed runs each
 cargo xtask bench fib nbody --runs 10  # selected workloads
@@ -207,10 +210,13 @@ fails. The reference is `lua5.5` from `PATH`; without it (or with `--build-refer
 Lua 5.5.1 source release is downloaded into `.cache/bench/` and built with `make posix`, which
 needs `make` and a C compiler. `--reference <path>` uses another interpreter.
 
-The numbers depend on the machine, so none are committed here. The manual `bench` job in GitLab CI
-runs the task on a CI runner and keeps the report as an artifact for four weeks.
-[`docs/performance.md`](docs/performance.md) analyses where rust-lua 1.0.0 loses time against the
-reference (2.6x on the geometric mean), workload by workload, and links the follow-up issues.
+The chart above shows median ratios on x86_64 Linux (`cargo xtask bench --runs 5 --warmup 1`,
+2.0.1 reaching **0.97x** geometric mean vs. Lua 5.5.1, down from 1.42x in 2.0.0; exact timings
+depend on the machine and full numbers are in [CHANGELOG.md](CHANGELOG.md)). The manual `bench`
+job in GitLab CI runs the task on a CI runner and keeps the report as an artifact for four weeks.
+[`docs/performance.md`](docs/performance.md) analyses where rust-lua 1.0.0 originally lost time
+against the reference (2.6x on the geometric mean), workload by workload, and links the follow-up
+issues.
 
 To see *where* the time goes, two profiling modes replace the timing. Both build `rust-lua` with
 the `profiling` Cargo profile (the release settings plus debug info), run each workload once, and still fail a workload whose output differs from the
@@ -298,7 +304,7 @@ suite included. It uploads both files to the project's generic package registry,
   the paths in `.upstream-exclude`, as one squash commit on `main` of
   [github.com/javerik/rust-lua](https://github.com/javerik/rust-lua), plus the tag. To release, bump
   the version, move the `[Unreleased]` entries to a dated `## [X.Y.Z]` section, merge, then tag
-  `master` (`git tag v2.0.0 && git push origin v2.0.0`) and press play on both manual jobs.
+  `master` (`git tag v2.0.1 && git push origin v2.0.1`) and press play on both manual jobs.
 
 Other branches and merge requests keep only the job artifact (one week).
 

@@ -7,6 +7,7 @@
 //! cost 5% of compiling the official test suite (#85). Entries are never
 //! removed; the cache lives as long as the function state.
 
+use alloc::rc::Rc;
 use alloc::vec;
 use alloc::vec::Vec;
 
@@ -45,7 +46,7 @@ fn mix64(tag: u64, x: u64) -> u64 {
 
 /// The hash of a key.
 #[inline]
-pub(super) fn hash_key(key: &KCacheKey<'_>) -> u64 {
+pub(super) fn hash_key(key: &KCacheKey<'_>, owned: &[Rc<[u8]>]) -> u64 {
     const BASIS: u64 = 0xcbf2_9ce4_8422_2325;
     match *key {
         KCacheKey::Nil => 0x1000_0001,
@@ -58,19 +59,48 @@ pub(super) fn hash_key(key: &KCacheKey<'_>) -> u64 {
             let h = fnv(BASIS, s);
             h ^ (h >> 32)
         }
+        KCacheKey::OwnedStr(id) => {
+            let h = fnv(BASIS, &owned[id as usize]);
+            h ^ (h >> 32)
+        }
+    }
+}
+
+/// Compares two keys for equality, treating [`KCacheKey::Str`] and
+/// [`KCacheKey::OwnedStr`] with identical bytes as equal.
+#[inline]
+fn keys_eq(a: &KCacheKey<'_>, b: &KCacheKey<'_>, owned: &[Rc<[u8]>]) -> bool {
+    match (*a, *b) {
+        (KCacheKey::Str(x), KCacheKey::Str(y)) => x == y,
+        (KCacheKey::Str(x), KCacheKey::OwnedStr(id))
+        | (KCacheKey::OwnedStr(id), KCacheKey::Str(x)) => x == &*owned[id as usize],
+        (KCacheKey::OwnedStr(i), KCacheKey::OwnedStr(j)) => {
+            i == j || owned[i as usize] == owned[j as usize]
+        }
+        (x, y) => x == y,
     }
 }
 
 impl<'a> KCache<'a> {
+    /// Resets the cache for reuse in another function without freeing its
+    /// backing allocation.
+    #[inline]
+    pub(super) fn clear(&mut self) {
+        if self.len > 0 {
+            self.slots.fill(None);
+            self.len = 0;
+        }
+    }
+
     /// The slot holding `key` (with precomputed `h`), or the empty slot
     /// where it would go. The table must not be empty.
     #[inline]
-    fn slot(&self, h: u64, key: &KCacheKey<'a>) -> usize {
+    fn slot(&self, h: u64, key: &KCacheKey<'a>, owned: &[Rc<[u8]>]) -> usize {
         let mask = self.slots.len() - 1;
         let mut i = h as usize & mask;
         // The load factor stays at most 3/4, so an empty slot ends the loop.
         while let Some((sh, k, _)) = &self.slots[i] {
-            if *sh == h && k == key {
+            if *sh == h && keys_eq(k, key, owned) {
                 break;
             }
             i = (i + 1) & mask;
@@ -80,14 +110,19 @@ impl<'a> KCache<'a> {
 
     /// The constant index cached under `key` with precomputed hash `h`.
     #[inline]
-    pub(super) fn get_hashed(&self, h: u64, key: &KCacheKey<'a>) -> Option<u32> {
+    pub(super) fn get_hashed(
+        &self,
+        h: u64,
+        key: &KCacheKey<'a>,
+        owned: &[Rc<[u8]>],
+    ) -> Option<u32> {
         if self.slots.is_empty() {
             return None;
         }
         let mask = self.slots.len() - 1;
         let mut i = h as usize & mask;
         while let Some((sh, k, v)) = &self.slots[i] {
-            if *sh == h && k == key {
+            if *sh == h && keys_eq(k, key, owned) {
                 return Some(*v);
             }
             i = (i + 1) & mask;
@@ -99,16 +134,22 @@ impl<'a> KCache<'a> {
     #[cfg(test)]
     #[inline]
     pub(super) fn get(&self, key: &KCacheKey<'a>) -> Option<u32> {
-        self.get_hashed(hash_key(key), key)
+        self.get_hashed(hash_key(key, &[]), key, &[])
     }
 
     /// Caches `value` under `key` with precomputed hash `h`.
     #[inline]
-    pub(super) fn insert_hashed(&mut self, h: u64, key: KCacheKey<'a>, value: u32) {
+    pub(super) fn insert_hashed(
+        &mut self,
+        h: u64,
+        key: KCacheKey<'a>,
+        value: u32,
+        owned: &[Rc<[u8]>],
+    ) {
         if (self.len + 1) * 4 > self.slots.len() * 3 {
             self.grow();
         }
-        let i = self.slot(h, &key);
+        let i = self.slot(h, &key, owned);
         if self.slots[i].is_none() {
             self.len += 1;
         }
@@ -118,8 +159,8 @@ impl<'a> KCache<'a> {
     /// Caches `value` under `key`, replacing an earlier value.
     #[cfg(test)]
     pub(super) fn insert(&mut self, key: KCacheKey<'a>, value: u32) {
-        let h = hash_key(&key);
-        self.insert_hashed(h, key, value);
+        let h = hash_key(&key, &[]);
+        self.insert_hashed(h, key, value, &[]);
     }
 
     /// Doubles the number of slots (or allocates the first ones).

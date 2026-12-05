@@ -39,6 +39,12 @@ fn is_border(heap: &Heap, t: Gc<Table>, n: i64) -> bool {
 }
 
 #[test]
+fn compact_sizes() {
+    assert_eq!(core::mem::size_of::<Node>(), 32);
+    assert_eq!(core::mem::size_of::<Table>(), 56);
+}
+
+#[test]
 fn float_keys_are_normalized() {
     let mut heap = Heap::default();
     let t = heap.alloc(Table::new());

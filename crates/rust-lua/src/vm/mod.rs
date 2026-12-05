@@ -98,6 +98,8 @@ mod strlib;
 mod tablib;
 #[cfg(all(test, feature = "compiler", feature = "libs"))]
 mod tests;
+#[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+mod threaded;
 #[cfg(feature = "lib-utf8")]
 mod utf8lib;
 
@@ -581,6 +583,9 @@ pub(crate) struct State {
     /// [`State::execute`] for every coroutine and re-entry of this state.
     #[cfg(feature = "opcode-stats")]
     pub(crate) opcode_stats: OpcodeStats,
+    /// Reusable prototype cache for [`State::execute`], shared across
+    /// coroutine resumes and re-entries and cleared on garbage collection.
+    pub(crate) proto_cache: Box<[Option<execute::CachedProto>; execute::PROTO_CACHE_SIZE]>,
     /// Collect at every safe point, to find missing roots.
     #[cfg(test)]
     pub(crate) gc_stress: bool,
@@ -656,6 +661,7 @@ impl State {
             io_files: Vec::new(),
             #[cfg(feature = "opcode-stats")]
             opcode_stats: OpcodeStats::default(),
+            proto_cache: Box::new([const { None }; execute::PROTO_CACHE_SIZE]),
             #[cfg(test)]
             gc_stress: false,
             #[cfg(test)]

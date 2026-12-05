@@ -40,6 +40,8 @@ pub(super) enum KValue<'a> {
     Int(i64),
     Float(f64),
     Str(&'a [u8]),
+    /// Owned decoded string stored in `Compiler::owned_strings[id]`.
+    OwnedStr(u32),
 }
 
 /// A key of the constant cache (`fs->kcache`, a table in the reference).
@@ -50,7 +52,7 @@ pub(super) enum KValue<'a> {
 /// [`FloatZero`](KCacheKey::FloatZero) here. Other floats are keyed by a
 /// value close to them that is never an integer (see `numberk`), stored as
 /// its bits.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum KCacheKey<'a> {
     Nil,
     Bool(bool),
@@ -58,6 +60,8 @@ pub(super) enum KCacheKey<'a> {
     FloatZero,
     Float(u64),
     Str(&'a [u8]),
+    /// Owned decoded string stored in `Compiler::owned_strings[id]`.
+    OwnedStr(u32),
 }
 
 /// The kinds of expressions and variables (`expkind`), with their payloads
@@ -80,6 +84,9 @@ pub(super) enum ExpKind<'a> {
     KInt(i64),
     /// A string constant (`VKSTR`).
     KStr(&'a [u8]),
+    /// An owned decoded string constant (`VKSTR`), indexed into
+    /// `Compiler::owned_strings`.
+    KStrOwned(u32),
     /// A value in a fixed register (`VNONRELOC`).
     NonReloc(u32),
     /// A local variable: its register and its index among the function's
@@ -250,6 +257,7 @@ fn const2exp<'a>(v: KValue<'a>) -> ExpKind<'a> {
         KValue::Bool(true) => ExpKind::True,
         KValue::Nil => ExpKind::Nil,
         KValue::Str(s) => ExpKind::KStr(s),
+        KValue::OwnedStr(id) => ExpKind::KStrOwned(id),
     }
 }
 
@@ -674,18 +682,42 @@ impl<'a> Compiler<'a> {
     /// produced by `make_v` (`k2proto`).
     #[inline]
     fn k2proto(&mut self, key: KCacheKey<'a>, make_v: impl FnOnce() -> Constant) -> CResult<u32> {
-        let h = super::kcache::hash_key(&key);
-        if let Some(k) = self.fs().kcache.get_hashed(h, &key) {
+        let h = super::kcache::hash_key(&key, &self.owned_strings);
+        if let Some(k) = self.fs().kcache.get_hashed(h, &key, &self.owned_strings) {
             return Ok(k);
         }
         let k = self.addk(make_v())?;
-        self.fs_mut().kcache.insert_hashed(h, key, k);
+        let owned = &self.owned_strings;
+        self.funcs
+            .last_mut()
+            .expect("no function is being compiled")
+            .kcache
+            .insert_hashed(h, key, k, owned);
         Ok(k)
     }
 
     /// The index of string constant `s` (`stringK`).
     pub(super) fn string_k(&mut self, s: &'a [u8]) -> CResult<u32> {
         self.k2proto(KCacheKey::Str(s), || Constant::Str(Rc::from(s)))
+    }
+
+    /// The index of an owned decoded string constant in
+    /// `self.owned_strings[id]` (`stringK`).
+    pub(super) fn string_k_owned(&mut self, id: u32) -> CResult<u32> {
+        let key = KCacheKey::OwnedStr(id);
+        let h = super::kcache::hash_key(&key, &self.owned_strings);
+        if let Some(k) = self.fs().kcache.get_hashed(h, &key, &self.owned_strings) {
+            return Ok(k);
+        }
+        let rc = Rc::clone(&self.owned_strings[id as usize]);
+        let k = self.addk(Constant::Str(rc))?;
+        let owned = &self.owned_strings;
+        self.funcs
+            .last_mut()
+            .expect("no function is being compiled")
+            .kcache
+            .insert_hashed(h, key, k, owned);
+        Ok(k)
     }
 
     /// The index of integer constant `n` (`luaK_intK`).
@@ -765,6 +797,7 @@ impl<'a> Compiler<'a> {
             ExpKind::True => Some(KValue::Bool(true)),
             ExpKind::Nil => Some(KValue::Nil),
             ExpKind::KStr(s) => Some(KValue::Str(s)),
+            ExpKind::KStrOwned(id) => Some(KValue::OwnedStr(id)),
             ExpKind::Const(info) => Some(self.actvar[info as usize].k),
             _ => tonumeral(e).map(|n| match n {
                 Number::Int(i) => KValue::Int(i),
@@ -829,10 +862,11 @@ impl<'a> Compiler<'a> {
     /// Turns a string constant into a `K` expression and returns its index
     /// (`str2K`).
     fn str2k(&mut self, e: &mut ExpDesc<'a>) -> CResult<u32> {
-        let ExpKind::KStr(s) = e.k else {
-            unreachable!("not a string constant");
+        let k = match e.k {
+            ExpKind::KStr(s) => self.string_k(s)?,
+            ExpKind::KStrOwned(id) => self.string_k_owned(id)?,
+            _ => unreachable!("not a string constant"),
         };
-        let k = self.string_k(s)?;
         e.k = ExpKind::K(k);
         Ok(k)
     }
@@ -916,7 +950,7 @@ impl<'a> Compiler<'a> {
             ExpKind::True => {
                 self.code_abc(OpCode::LoadTrue, reg, 0, 0);
             }
-            ExpKind::KStr(_) => {
+            ExpKind::KStr(_) | ExpKind::KStrOwned(_) => {
                 let k = self.str2k(e)?;
                 self.code_k(reg, k);
             }
@@ -1068,6 +1102,7 @@ impl<'a> Compiler<'a> {
                 ExpKind::KInt(i) => self.int_k(i)?,
                 ExpKind::KFlt(f) => self.number_k(f)?,
                 ExpKind::KStr(s) => self.string_k(s)?,
+                ExpKind::KStrOwned(id) => self.string_k_owned(id)?,
                 ExpKind::K(info) => info,
                 _ => return Ok(false), // not a constant
             };
@@ -1167,6 +1202,7 @@ impl<'a> Compiler<'a> {
             | ExpKind::KFlt(_)
             | ExpKind::KInt(_)
             | ExpKind::KStr(_)
+            | ExpKind::KStrOwned(_)
             | ExpKind::True => NO_JUMP, // always true; do nothing
             _ => self.jumponcond(e, false)?, // jump when false
         };
@@ -1228,7 +1264,7 @@ impl<'a> Compiler<'a> {
     /// parameter. An upvalue can only be indexed by a short string constant.
     pub(super) fn indexed(&mut self, t: &mut ExpDesc<'a>, k: &mut ExpDesc<'a>) -> CResult {
         let mut keystr = -1;
-        if let ExpKind::KStr(_) = k.k {
+        if matches!(k.k, ExpKind::KStr(_) | ExpKind::KStrOwned(_)) {
             keystr = self.str2k(k)? as i32;
         }
         debug_assert!(

@@ -83,11 +83,8 @@ impl State {
     /// A new thread whose body is `f` (`lua_newthread` and moving the
     /// function onto its stack). The thread is not rooted.
     pub(crate) fn new_thread(&mut self, f: Value) -> Gc<Thread> {
-        let mut thread = Thread::with_base_frame();
-        thread.stack[1] = f;
-        thread.top = 2;
-        thread.hooks = self.thread.hooks.inherited();
-        self.heap.alloc(thread)
+        let hooks = self.thread.hooks.inherited();
+        self.heap.alloc_thread(f, hooks)
     }
 
     /// The status of thread `co` (`auxstatus`).
@@ -171,6 +168,58 @@ impl State {
             }
             return self.resume_error(first, "cannot resume non-suspended coroutine");
         }
+        let n_ccalls = self.thread.n_ccalls;
+        if n_ccalls >= self.max_c_calls {
+            return self.resume_cstack_error(co, first, narg, max_stack);
+        }
+        if let Some(msg) = self.heap.switch_thread_and_move_args(
+            self.thread_ref,
+            co,
+            &mut self.thread,
+            first,
+            narg,
+            max_stack,
+        )? {
+            return self.resume_error(first, msg);
+        }
+        self.resumers.push(self.thread_ref);
+        self.thread_ref = co;
+        let outcome = self.run_resume(narg, n_ccalls);
+        // Move the results, or a copy of the error object, which stays
+        // for `close_thread`.
+        let (nres, keep) = match outcome {
+            Some(n) => (n, 0),
+            None => (1, 1),
+        };
+        let prev = self.resumers.pop().expect("resumer exists");
+        let ok = self.heap.switch_thread_and_move_results(
+            self.thread_ref,
+            prev,
+            &mut self.thread,
+            nres,
+            keep,
+            max_stack,
+        )?;
+        self.thread_ref = prev;
+        if !ok {
+            self.heap.get_mut(co)?.clear_dead();
+            return self.resume_error(self.thread.top, "too many results to resume");
+        }
+        Ok(outcome)
+    }
+
+    /// Cold error path for [`resume`](Self::resume) when `n_ccalls >= max_c_calls`:
+    /// checks status/stack errors first to match reference error priority,
+    /// then reports `"C stack overflow"`.
+    #[cold]
+    #[inline(never)]
+    fn resume_cstack_error(
+        &mut self,
+        co: Gc<Thread>,
+        first: usize,
+        narg: usize,
+        max_stack: usize,
+    ) -> Result<Option<usize>, LuaError> {
         let th = self.heap.get(co)?;
         if !stack_has_room(th.top, narg, max_stack) {
             return self.resume_error(first, "too many arguments to resume");
@@ -187,52 +236,59 @@ impl State {
         if let Some(msg) = err_msg {
             return self.resume_error(first, msg);
         }
-        let n_ccalls = self.thread.n_ccalls;
-        if n_ccalls >= self.max_c_calls {
-            return self.resume_error(first, "C stack overflow");
+        self.resume_error(first, "C stack overflow")
+    }
+
+    /// Prepares the fast path for resuming a coroutine that yielded directly
+    /// from `coroutine.yield` inside its top-level Lua frame (`OP_CALL`).
+    /// Returns `Ok(true)` if the frame is ready for `self.execute(1)`,
+    /// `Ok(false)` to fall back to `self.resume_yielded(1, narg)`.
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn try_prep_fast_yield_resume(&mut self, narg: usize) -> Result<bool, LuaError> {
+        if self.thread.stack.len() < 264
+            && self.heap.memory_limit().is_none()
+            && 264 <= self.max_lua_stack + EXTRA_STACK
+        {
+            self.thread.stack.resize(264, Value::Nil);
+            self.thread.refresh_extra_bytes();
+            self.heap.sync_running_thread(&self.thread);
         }
-        self.heap.switch_thread_and_move_args(
-            self.thread_ref,
-            co,
-            &mut self.thread,
-            first,
-            narg,
-            max_stack,
-        )?;
-        self.resumers.push(self.thread_ref);
-        self.thread_ref = co;
-        let outcome = self.run_resume(narg, n_ccalls);
-        // Move the results, or a copy of the error object, which stays
-        // for `close_thread`.
-        let (nres, keep) = match outcome {
-            Some(n) => (n, 0),
-            None => (1, 1),
-        };
-        let prev = self.resumers.pop().expect("resumer exists");
-        if !stack_has_room(self.heap.get(prev)?.top, nres + 1, max_stack) {
-            self.thread.top = self.thread.top - nres + keep;
-            self.heap.switch_thread_and_move_results(
-                self.thread_ref,
-                prev,
-                &mut self.thread,
-                0,
-                0,
-                max_stack,
-            )?;
-            self.thread_ref = prev;
-            self.heap.get_mut(co)?.clear_dead();
-            return self.resume_error(self.thread.top, "too many results to resume");
+        let fast_call = self.thread.frames.len() == 3
+            && self.thread.hooks.mask == 0
+            && self.thread.continuations.is_empty()
+            && self.thread.frames[1].is_lua()
+            && {
+                let f1 = self.thread.frames[1];
+                f1.savedpc > 0
+                    && matches!(
+                        self.thread.stack[f1.func],
+                        Value::LuaFunction(cl)
+                            if self
+                                .heap
+                                .get(cl)
+                                .is_ok_and(|lf| {
+                                    (lf.data.proto.code[f1.savedpc as usize - 1] & 0x7f)
+                                        == u32::from(crate::compile::opcodes::op::Call)
+                                })
+                    )
+            };
+        if !fast_call {
+            return Ok(false);
         }
-        self.heap.switch_thread_and_move_results(
-            self.thread_ref,
-            prev,
-            &mut self.thread,
-            nres,
-            keep,
-            max_stack,
-        )?;
-        self.thread_ref = prev;
-        Ok(outcome)
+        let yield_ci = self.thread.frames[2];
+        let wanted = i32::from(yield_ci.nresults);
+        if wanted == 1 && narg == 1 {
+            let th = &mut *self.thread;
+            th.stack[yield_ci.func] = th.stack[th.top - 1];
+            th.top = yield_ci.func + 1;
+        } else if wanted == 0 {
+            self.thread.top = yield_ci.func;
+        } else {
+            self.move_results(yield_ci.func, narg, wanted)?;
+        }
+        self.thread.frames.truncate(2);
+        Ok(true)
     }
 
     /// Fails a resume before it starts (`resume_error`): drops the values
@@ -253,7 +309,7 @@ impl State {
     /// Returns the number of values yielded or returned, on top of the
     /// stack, or `None` if the coroutine died of an error; then the error
     /// object is on top.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
     fn run_resume(&mut self, narg: usize, n_ccalls: u32) -> Option<usize> {
         // `L->nCcalls = getCcalls(from)`: no calls that cannot yield.
         self.thread.n_ccalls = n_ccalls;
@@ -265,7 +321,11 @@ impl State {
         } else {
             self.thread.status = ThreadStatus::Ok;
             self.thread.n_ccalls += 1;
-            self.resume_yielded(1, narg)
+            match self.try_prep_fast_yield_resume(narg) {
+                Ok(true) => self.execute(1),
+                Ok(false) => self.resume_yielded(1, narg),
+                Err(e) => Err(e),
+            }
         };
         let e = match result {
             Ok(()) => return Some(self.thread.top - 1), // the results
@@ -356,6 +416,7 @@ impl State {
         let status = self.thread.status;
         // `resetCI`
         self.thread.frames.truncate(1);
+        self.thread.clear_cont_from(1);
         self.thread.frames[0] = CallInfo::base();
         self.thread.stack[0] = Value::Nil;
         self.thread.status = ThreadStatus::Ok;

@@ -8,7 +8,7 @@
 //! are not needed).
 
 use super::{LuaError, State, Status};
-use crate::value::{Thread, Value};
+use crate::value::{Thread, ThreadInner, Value};
 
 /// The largest stack size, in slots (`LUAI_MAXSTACK`).
 pub(crate) const LUAI_MAXSTACK: usize = 1_000_000;
@@ -29,14 +29,16 @@ const STACK_ERR_SPACE: usize = 200;
 impl Thread {
     /// A stack of the initial size, with nothing on it.
     pub(crate) fn with_basic_stack() -> Thread {
-        let mut thread = Thread {
+        let mut thread = Thread::from_inner(ThreadInner {
             stack: alloc::vec![Value::Nil; BASIC_STACK_SIZE + EXTRA_STACK],
-            ..Thread::default()
-        };
+            ..ThreadInner::default()
+        });
         thread.refresh_extra_bytes();
         thread
     }
+}
 
+impl ThreadInner {
     /// The stack size (`stacksize`): the slots up to `stack_last`.
     #[inline]
     pub(crate) fn stack_size(&self) -> usize {
@@ -54,21 +56,20 @@ impl Thread {
     }
 
     /// Shrinks the stack if it is much larger than the part in use
-    /// (`luaD_shrinkstack`). Called after errors and by the collector, so a
-    /// stack that grew by [`STACK_ERR_SPACE`] for a stack overflow can be
-    /// used normally again.
-    pub(crate) fn shrink_stack(&mut self, max_stack: usize) {
+    /// (`luaD_shrinkstack`). Never shrinks below `min_size`.
+    pub(crate) fn shrink_stack_min(&mut self, max_stack: usize, min_size: usize) {
         let in_use = (self.live_len() + 1).max(LUA_MINSTACK);
         let max = if in_use > max_stack / 3 {
             max_stack
         } else {
             in_use * 3
-        };
+        }
+        .max(min_size);
         if in_use <= max_stack && self.stack_size() > max {
             let size = if in_use > max_stack / 2 {
                 max_stack
             } else {
-                in_use * 2
+                (in_use * 2).max(min_size)
             };
             self.realloc_stack(size);
         }
@@ -79,6 +80,14 @@ impl Thread {
             self.frames.shrink_to(min_frames);
             self.refresh_extra_bytes();
         }
+    }
+
+    /// Shrinks the stack if it is much larger than the part in use
+    /// (`luaD_shrinkstack`). Called after errors and by the collector, so a
+    /// stack that grew by [`STACK_ERR_SPACE`] for a stack overflow can be
+    /// used normally again.
+    pub(crate) fn shrink_stack(&mut self, max_stack: usize) {
+        self.shrink_stack_min(max_stack, 0);
     }
 }
 
@@ -179,7 +188,7 @@ impl State {
             }
             res?;
         }
-        let th = &mut self.thread;
+        let th = &mut *self.thread;
         th.stack[th.top] = value;
         th.top += 1;
         if let Some(ci) = th.frames.last_mut() {

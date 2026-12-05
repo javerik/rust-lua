@@ -275,6 +275,13 @@ fn modf(state: &mut State) -> Result<usize, LuaError> {
 /// `math.sqrt(x)` (`math_sqrt`).
 #[inline]
 fn sqrt(state: &mut State) -> Result<usize, LuaError> {
+    if let Value::Float(x) = state.arg(1) {
+        let th = &mut *state.thread;
+        let top = th.top;
+        th.stack[top] = Value::Float(m::sqrt(x));
+        th.top = top + 1;
+        return Ok(1);
+    }
     let x = state.check_number(1)?;
     push_float(state, m::sqrt(x))
 }

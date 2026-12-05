@@ -77,11 +77,11 @@ fn everything_reachable_survives() {
     );
     // Through a thread stack.
     let on_stack = heap.alloc(Userdata::default());
-    let thread = heap.alloc(Thread {
+    let thread = heap.alloc(Thread::from_inner(crate::value::ThreadInner {
         stack: vec![Value::Nil, Value::Userdata(on_stack)],
         top: 2, // both slots are live
-        ..Thread::default()
-    });
+        ..crate::value::ThreadInner::default()
+    }));
     // Through the extra roots.
     let extra = heap.alloc(RustFunction::default());
     let long = heap.new_string(&[b'x'; 80]);
@@ -165,10 +165,9 @@ fn dead_strings_leave_the_intern_table() {
     assert_eq!(heap.interned.len(), fixed + 2);
 
     heap.full_gc(&roots(Value::Table(registry)));
-    // The freed string's entry stays until the table is purged (#86), but
-    // its stale handle matches nothing.
+    // The freed string is unlinked from the intern table during sweep.
     assert_eq!(heap.interned.live_len(&heap.strings), fixed + 1);
-    assert_eq!(heap.interned.len(), fixed + 2);
+    assert_eq!(heap.interned.len(), fixed + 1);
     assert!(!heap.contains(old));
     assert_eq!(heap.new_string(b"kept"), kept);
     // Re-creating a freed string gives a new, working object.
@@ -349,12 +348,12 @@ fn open_upvalues_keep_their_thread_and_the_running_thread_is_a_root() {
         index: 0,
     });
     let on_stack = heap.alloc(Table::new());
-    let running = Thread {
+    let running = Thread::from_inner(crate::value::ThreadInner {
         stack: vec![Value::Table(on_stack)],
         top: 1,
         open_upvals: vec![(0, uv)],
-        ..Thread::default()
-    };
+        ..crate::value::ThreadInner::default()
+    });
     let freed = heap.full_gc(&Roots {
         registry: Value::Nil,
         threads: &[],
@@ -843,11 +842,11 @@ fn interleaved_mutation_and_steps_free_nothing_live() {
 fn a_thread_is_traversed_again_at_the_atomic_phase() {
     let mut heap = Heap::default();
     let registry = heap.alloc(Table::new());
-    let thread = heap.alloc(Thread {
+    let thread = heap.alloc(Thread::from_inner(crate::value::ThreadInner {
         stack: vec![Value::Nil],
         top: 1, // slot 0 is live (a local of a suspended frame)
-        ..Thread::default()
-    });
+        ..crate::value::ThreadInner::default()
+    }));
     set(
         &mut heap,
         registry,
@@ -1226,11 +1225,11 @@ fn all_weak_table_ends_black_after_being_touched() {
 fn an_old_thread_is_traversed_by_every_minor_collection() {
     let mut heap = Heap::default();
     let registry = heap.alloc(Table::new());
-    let thread = heap.alloc(Thread {
+    let thread = heap.alloc(Thread::from_inner(crate::value::ThreadInner {
         stack: vec![Value::Nil],
         top: 1, // slot 0 is live (a local of a suspended frame)
-        ..Thread::default()
-    });
+        ..crate::value::ThreadInner::default()
+    }));
     set(
         &mut heap,
         registry,
@@ -1377,11 +1376,11 @@ fn dead_stack_slots_are_cleared_by_the_atomic_phase_not_marked() {
     let registry = heap.alloc(Table::new());
     let live = heap.alloc(Table::new());
     let dead = heap.alloc(Table::new());
-    let thread = heap.alloc(Thread {
+    let thread = heap.alloc(Thread::from_inner(crate::value::ThreadInner {
         stack: vec![Value::Table(live), Value::Table(dead), Value::Integer(7)],
         top: 1,
-        ..Thread::default()
-    });
+        ..crate::value::ThreadInner::default()
+    }));
     set(
         &mut heap,
         registry,
