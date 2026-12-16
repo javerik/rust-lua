@@ -11,6 +11,7 @@ keywords = ["lua", "interpreter", "scripting", "no_std"]
 categories = ["compilers", "no-std"]
 
 [features]
+jit = []
 default = ["std", "libs", "compiler"]
 # Enables the parts that need an operating system (io/os libraries, ...).
 std = ["dep:jiff"]
@@ -47,6 +48,9 @@ name = "embedding"
 required-features = ["compiler"]
 
 [dependencies]
+# Checked reconstruction of native register values from split table slots.
+zerocopy = { version = "0.8.33", default-features = false, features = ["derive"] }
+
 # The math functions without `std` (`core` has no `sin`, `exp`, `pow`, ...);
 # with `std` only the exact `frexp` and `ldexp`.
 libm = "0.2.16"

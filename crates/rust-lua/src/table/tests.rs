@@ -1,3 +1,4 @@
+use super::array::ArrayView;
 use super::*;
 use crate::heap::Heap;
 use crate::value::LuaFunction;
@@ -42,6 +43,87 @@ fn is_border(heap: &Heap, t: Gc<Table>, n: i64) -> bool {
 fn compact_sizes() {
     assert_eq!(core::mem::size_of::<Node>(), 32);
     assert_eq!(core::mem::size_of::<Table>(), 56);
+}
+
+#[test]
+fn split_array_resizes_at_exact_byte_budget() {
+    let strings = Arena::new();
+    let mut t = Table::with_capacity(65, 0);
+    // Odd counts exercise the unaligned tag boundary. Growing by just one
+    // slot also makes the source and destination tag ranges overlap.
+    for i in 1..=65 {
+        t.set_int(&strings, i, Value::Integer(-i), None).unwrap();
+    }
+    assert_eq!(t.heap_bytes(), 65 * 9);
+    assert_eq!(Table::layout_bytes(66, 0), Some(66 * 9));
+    assert_eq!(
+        t.resize_array(&strings, 66, Some(8)),
+        Err(TableError::NoMemory)
+    );
+    assert_eq!(t.array_size(), 65);
+    t.resize_array(&strings, 66, Some(9)).unwrap();
+    assert_eq!(t.len(1), 65);
+    assert!(t.get_int(66).is_nil());
+    for i in 1..=65 {
+        assert_eq!(int(t.get_int(i)), Some(-i));
+    }
+
+    // Move the final two live keys into the hash part and back again.
+    t.resize(&strings, 63, 2, None).unwrap();
+    assert_eq!(t.len(1), 65);
+    let mut key = Value::Nil;
+    for i in 1..=63 {
+        let (k, v) = t.next(&strings, key).unwrap().unwrap();
+        assert_eq!((int(k), int(v)), (Some(i), Some(-i)));
+        key = k;
+    }
+    let mut tail = Vec::new();
+    while let Some((k, v)) = t.next(&strings, key).unwrap() {
+        tail.push((int(k), int(v)));
+        key = k;
+    }
+    tail.sort_unstable();
+    assert_eq!(tail, [(Some(64), Some(-64)), (Some(65), Some(-65))]);
+    t.resize(&strings, 66, 0, None).unwrap();
+    assert_eq!(t.len(1), 65);
+    assert_eq!(t.heap_bytes(), 66 * 9);
+    assert_eq!(int(t.get_int(65)), Some(-65));
+}
+
+#[test]
+fn split_slots_preserve_payload_bits_and_collectable_tags() {
+    use crate::value::{RustFunction, Thread, Userdata};
+    let mut heap = Heap::default();
+    let values = [
+        Value::Nil,
+        Value::Boolean(false),
+        Value::Boolean(true),
+        Value::Integer(i64::MIN),
+        Value::Float(-0.0),
+        Value::Float(f64::from_bits(0xfff8_0000_0000_0123)),
+        Value::LightUserdata(u64::MAX),
+        Value::String(heap.new_string(b"s")),
+        Value::Table(heap.alloc(Table::new())),
+        Value::LuaFunction(LuaFunction::alloc_for_tests(&mut heap)),
+        Value::RustFunction(heap.alloc(RustFunction::default())),
+        Value::Userdata(heap.alloc(Userdata::default())),
+        Value::Thread(heap.alloc(Thread::default())),
+    ];
+    let mut t = Table::with_capacity(values.len(), 0);
+    t.set_list(&Arena::new(), values.len(), &values, None)
+        .unwrap();
+    assert!(
+        t.array_view()
+            .iter()
+            .map(pack_key)
+            .eq(values.into_iter().map(pack_key))
+    );
+    assert!(
+        t.array_view()
+            .collectables()
+            .map(|v| v.gc_ref().unwrap())
+            .eq(values.into_iter().filter_map(Value::gc_ref))
+    );
 }
 
 #[test]
@@ -543,7 +625,7 @@ fn growth_is_counted_in_heap_bytes() {
         set(&mut heap, t, Value::Integer(i), Value::Integer(i));
     }
     assert_eq!(heap.total_bytes(), before + table(&heap, t).heap_bytes());
-    assert!(heap.total_bytes() >= before + 100 * size_of::<Value>());
+    assert!(heap.total_bytes() >= before + 100 * SLOT_BYTES);
 }
 
 #[test]
@@ -854,4 +936,515 @@ fn set_existing_writes_only_non_nil_fields() {
             .unwrap()
     );
     assert!(get(&heap, t, Value::Integer(100)).is_nil());
+}
+
+/// The values `1..=n` of the array part, the hash part's size and entry for
+/// key 1000, and the length hint: what a refused resize must leave alone.
+fn resize_snapshot(t: &Table, n: i64) -> (usize, usize, u32, Vec<Option<i64>>, Option<i64>) {
+    (
+        t.array_size(),
+        t.hash_size(),
+        t.len_hint.get(),
+        (1..=n).map(|i| int(t.get_int(i))).collect(),
+        int(t.get_int(1000)),
+    )
+}
+
+/// Array parts of at least `REALLOC_MIN_SLOTS` slots grow in place (#140). A
+/// refused growth, by the `max_growth` budget or by a reservation that cannot
+/// succeed, leaves the array, the hash part and the length hint as they were;
+/// a successful one keeps every value.
+#[test]
+fn refused_array_growth_leaves_the_table_intact() {
+    let n = REALLOC_MIN_SLOTS as i64;
+    let strings = Arena::new();
+    let mut t = Table::new();
+    for i in 1..=n {
+        t.set_int(&strings, i, Value::Integer(i * 10), None)
+            .unwrap();
+    }
+    t.set_int(&strings, 1000, Value::Integer(-1), None).unwrap();
+    assert_eq!(t.array_size(), REALLOC_MIN_SLOTS);
+    let nhash = t.hash_size();
+    let before = resize_snapshot(&t, n);
+
+    // Over the budget: refused before anything is reserved.
+    assert_eq!(
+        t.resize(&strings, 4 * REALLOC_MIN_SLOTS, nhash, Some(0)),
+        Err(TableError::NoMemory)
+    );
+    assert_eq!(resize_snapshot(&t, n), before);
+
+    // More than `isize::MAX` bytes: the reservation fails after the array
+    // was taken out of the table, which must put it back unchanged.
+    let huge = isize::MAX as usize / SLOT_BYTES + 1;
+    assert_eq!(
+        t.resize(&strings, huge, nhash, None),
+        Err(TableError::NoMemory)
+    );
+    assert_eq!(resize_snapshot(&t, n), before);
+
+    t.resize(&strings, 4 * REALLOC_MIN_SLOTS, nhash, None)
+        .unwrap();
+    assert_eq!(t.array_size(), 4 * REALLOC_MIN_SLOTS);
+    assert_eq!(t.hash_size(), nhash);
+    for i in 1..=n {
+        assert_eq!(int(t.get_int(i)), Some(i * 10));
+    }
+    assert!((n + 1..=4 * n).all(|i| t.get_int(i).is_nil()));
+    assert_eq!(int(t.get_int(1000)), Some(-1));
+}
+
+/// A pooled array part (`TablePool`, lengths 1 to 8) is cleared when it is
+/// recycled, and grows by copying into a fresh block (it is below
+/// `REALLOC_MIN_SLOTS`).
+#[test]
+fn pooled_array_parts_grow() {
+    let strings = Arena::new();
+    let mut pool = TablePool::default();
+    let mut dead = pool.alloc_table(4, 0);
+    dead.set_int(&strings, 1, Value::Integer(7), None).unwrap();
+    pool.recycle(&mut dead);
+    let mut t = pool.alloc_table(4, 0);
+    assert_eq!(t.array_size(), 4);
+    assert!(t.get_int(1).is_nil());
+    for i in 1..=5 {
+        t.set_int(&strings, i, Value::Integer(i), None).unwrap();
+    }
+    assert_eq!(t.array_size(), 8);
+    assert_eq!(
+        resize_snapshot(&t, 5).3,
+        (1..=5).map(Some).collect::<Vec<_>>()
+    );
+    assert!((6..=8).all(|i| t.get_int(i).is_nil()));
+}
+
+#[test]
+fn pooled_constructor_growth_respects_budget_and_clears_all_tags() {
+    let strings = Arena::new();
+    let mut pool = TablePool::default();
+    for n in 1..=8 {
+        let mut table = pool.alloc_table(n, 0);
+        table
+            .set_list(&strings, n, &vec![Value::Integer(-1); n], None)
+            .unwrap();
+        pool.recycle(&mut table);
+    }
+    let mut table = pool.alloc_table(1, 0);
+    table
+        .set_int(&strings, 1, Value::Integer(42), None)
+        .unwrap();
+    for n in 2..=8 {
+        assert_eq!(
+            pool.grow_list_array(&mut table, n, Some(8)),
+            Err(TableError::NoMemory)
+        );
+        assert_eq!(table.array_size(), n - 1);
+        assert!(pool.grow_list_array(&mut table, n, Some(9)).unwrap());
+        assert_eq!(int(table.get_int(1)), Some(42));
+        assert!(table.array_view().iter().skip(1).all(Value::is_nil));
+        assert!(
+            pool.alloc_table(n - 1, 0)
+                .array_view()
+                .iter()
+                .all(Value::is_nil)
+        );
+    }
+}
+
+/// A table whose array part holds exactly `values` (#135).
+fn array_table(values: &[Value]) -> Table {
+    let mut t = Table::with_capacity(values.len(), 0);
+    for (i, &v) in values.iter().enumerate() {
+        assert!(t.array_replace(i, v).is_some_and(Value::is_nil));
+    }
+    t
+}
+
+fn ints(view: ArrayView<'_>) -> Vec<Option<i64>> {
+    view.iter().map(int).collect()
+}
+
+/// The numbers of `view` as floats, `None` for anything else.
+fn nums(view: ArrayView<'_>) -> Vec<Option<f64>> {
+    view.iter()
+        .map(|v| match v {
+            Value::Integer(i) => Some(i as f64),
+            Value::Float(f) => Some(f),
+            _ => None,
+        })
+        .collect()
+}
+
+/// `Table::array_view` reads the array part in slot order, empty slots
+/// included, and never the hash part.
+#[test]
+fn array_view_reads_slots_in_order() {
+    let strings = Arena::new();
+    let mut t = Table::with_capacity(3, 1);
+    t.array_replace(0, Value::Integer(1));
+    t.array_replace(2, Value::Integer(3));
+    t.set_int(&strings, 100, Value::Integer(100), None).unwrap();
+    assert_eq!((t.array_size(), t.hash_size()), (3, 1));
+    assert_eq!(ints(t.array_view()), [Some(1), None, Some(3)]);
+    assert_eq!(t.array_view().iter().rev().find_map(int), Some(3));
+    assert_eq!(Table::new().array_view().iter().len(), 0);
+}
+
+/// `Table::array_replace` swaps one 0-based slot and refuses slots outside
+/// the array part.
+#[test]
+fn array_replace_swaps_one_slot() {
+    let mut t = array_table(&[Value::Integer(1), Value::Integer(2)]);
+    assert_eq!(t.array_replace(1, Value::Nil).map(int), Some(Some(2)));
+    assert!(t.array_replace(2, Value::Integer(3)).is_none());
+    assert!(t.array_replace(usize::MAX, Value::Integer(3)).is_none());
+    assert_eq!(ints(t.array_view()), [Some(1), None]);
+}
+
+/// `Table::array_set_int` (the array case of `luaV_fastseti`): it overwrites
+/// any slot of a table without a metatable, only non-empty slots of a table
+/// with one, and leaves keys outside the array part to the caller.
+#[test]
+fn array_set_int_respects_the_metatable() {
+    let mut heap = Heap::default();
+    let mt = heap.alloc(Table::new());
+    let mut t = array_table(&[Value::Integer(1), Value::Nil]);
+    assert_eq!(t.array_set_int(2, Value::Integer(20)), Some(true));
+    assert_eq!(t.array_set_int(1, Value::Nil), Some(true));
+    assert_eq!(t.array_set_int(0, Value::Integer(0)), None);
+    assert_eq!(t.array_set_int(3, Value::Integer(3)), None);
+    assert_eq!(t.array_set_int(i64::MIN, Value::Integer(3)), None);
+    assert_eq!(ints(t.array_view()), [None, Some(20)]);
+
+    t.set_metatable(Some(mt));
+    assert_eq!(t.array_set_int(1, Value::Integer(10)), Some(false));
+    assert_eq!(t.array_set_int(2, Value::Integer(21)), Some(true));
+    assert_eq!(ints(t.array_view()), [None, Some(21)]);
+}
+
+/// `Table::sort_array_fast` sorts integer, float, mixed and string prefixes
+/// in place, and leaves anything Lua's `<` could not order without a
+/// metamethod or an error to `auxsort`.
+#[test]
+fn sort_array_fast_handles_plain_arrays() {
+    let mut heap = Heap::default();
+    let (hb, ha) = (heap.new_string(b"b"), heap.new_string(b"a"));
+    let (a, b) = (Value::String(ha), Value::String(hb));
+    let mt = heap.alloc(Table::new());
+    let strings = heap.strings_for_tests();
+
+    let mut t = array_table(&[3, 1, 2, 0].map(Value::Integer));
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(true));
+    assert_eq!(ints(t.array_view()), [Some(1), Some(2), Some(3), Some(0)]);
+
+    let mut t = array_table(&[Value::Integer(4), Value::Float(2.5), Value::Integer(-1)]);
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(true));
+    assert_eq!(nums(t.array_view()), [Some(-1.0), Some(2.5), Some(4.0)]);
+
+    let mut t = array_table(&[Value::Float(2.5), Value::Integer(1), Value::Float(-1.0)]);
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(true));
+    assert_eq!(nums(t.array_view()), [Some(-1.0), Some(1.0), Some(2.5)]);
+
+    let mut t = array_table(&[Value::Float(2.0), Value::Float(-3.0), Value::Float(2.0)]);
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(true));
+    assert_eq!(nums(t.array_view()), [Some(-3.0), Some(2.0), Some(2.0)]);
+    assert!(t.array_view().iter().all(|v| matches!(v, Value::Float(_))));
+
+    let mut t = array_table(&[b, a, b]);
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(true));
+    let order: Vec<bool> = t
+        .array_view()
+        .iter()
+        .map(|v| matches!(v, Value::String(s) if s == ha))
+        .collect();
+    assert_eq!(order, [true, false, false]);
+
+    for values in [
+        &[Value::Integer(1), a][..],
+        &[Value::Float(f64::NAN), Value::Integer(1)],
+        &[Value::Float(1.0), a],
+        &[a, Value::Integer(1)],
+        &[Value::Boolean(true), Value::Boolean(false)],
+    ] {
+        let mut t = array_table(values);
+        assert_eq!(t.sort_array_fast(strings, values.len()), Ok(false));
+    }
+    let mut t = array_table(&[Value::Integer(2), Value::Integer(1)]);
+    assert_eq!(t.sort_array_fast(strings, 3), Ok(false));
+    t.set_metatable(Some(mt));
+    assert_eq!(t.sort_array_fast(strings, 2), Ok(false));
+    assert_eq!(ints(t.array_view()), [Some(2), Some(1)]);
+}
+
+/// The views the hot-loop kernels use (#135, #137): reads, runs found by
+/// scanning only the tag bytes, and payload-only integer updates.
+#[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+mod views {
+    use super::*;
+
+    fn mixed() -> Table {
+        array_table(&[
+            Value::Integer(1),
+            Value::Integer(2),
+            Value::Integer(3),
+            Value::Integer(4),
+            Value::Integer(5),
+            Value::Float(6.5),
+            Value::Integer(7),
+            Value::Integer(8),
+            Value::Nil,
+            Value::Integer(10),
+        ])
+    }
+
+    /// `n` integers `1..=n`, with `breaks` replaced by `Float(0.5)` and
+    /// `holes` by nil: runs that end inside and at the edges of the
+    /// 16-tag scan blocks.
+    fn long(n: usize, breaks: &[usize], holes: &[usize]) -> Table {
+        let values: Vec<Value> = (0..n)
+            .map(|i| {
+                if breaks.contains(&i) {
+                    Value::Float(0.5)
+                } else if holes.contains(&i) {
+                    Value::Nil
+                } else {
+                    Value::Integer(i as i64 + 1)
+                }
+            })
+            .collect();
+        array_table(&values)
+    }
+
+    #[test]
+    fn read_views_cover_ranges_and_chunks() {
+        let t = mixed();
+        let view = t.array_view();
+        assert_eq!(view.len(), 10);
+        assert_eq!(int(view.at(0)), Some(1));
+        assert!(view.get(8).is_some_and(Value::is_nil));
+        assert!(view.get(10).is_none());
+        let middle = view.range(2..6);
+        assert_eq!(middle.len(), 4);
+        assert_eq!(int(middle.at(0)), Some(3));
+        let chunks: Vec<usize> = view.chunks(4).map(ArrayView::len).collect();
+        assert_eq!(chunks, [4, 4, 2]);
+    }
+
+    #[test]
+    fn integer_runs_stop_at_the_first_other_tag() {
+        let t = mixed();
+        let view = t.array_view();
+        let run = view.int_prefix();
+        assert_eq!(
+            (run.len(), run.first(), run.last(), run.sum()),
+            (5, Some(1), Some(5), 15)
+        );
+        let run = view.int_suffix();
+        assert_eq!(
+            (run.len(), run.first(), run.last()),
+            (1, Some(10), Some(10))
+        );
+        let run = view.range(6..8).int_suffix();
+        assert_eq!((run.len(), run.first(), run.sum()), (2, Some(7), 15));
+        let run = view.range(5..10).int_prefix();
+        assert_eq!(
+            (run.len(), run.first(), run.last(), run.sum()),
+            (0, None, None, 0)
+        );
+        assert_eq!(view.non_nil_prefix(), 8);
+        assert_eq!(view.range(8..10).non_nil_prefix(), 0);
+        assert_eq!(view.range(0..0).int_prefix().len(), 0);
+        assert_eq!(view.range(0..0).int_suffix().len(), 0);
+    }
+
+    #[test]
+    fn runs_cross_scan_blocks() {
+        for n in [15, 16, 17, 31, 32, 33, 47, 64, 100] {
+            let t = long(n, &[], &[]);
+            let view = t.array_view();
+            let expect = (n * (n + 1) / 2) as i64;
+            assert_eq!(view.int_prefix().len(), n);
+            assert_eq!(view.int_prefix().sum(), expect);
+            assert_eq!(view.int_suffix().len(), n);
+            assert_eq!(view.non_nil_prefix(), n);
+            for stop in [0, 1, 15, 16, 17, 31, 32, 33, n - 1] {
+                if stop >= n {
+                    continue;
+                }
+                let t = long(n, &[stop], &[]);
+                let view = t.array_view();
+                let run = view.int_prefix();
+                assert_eq!(run.len(), stop, "n {n}, float at {stop}");
+                assert_eq!(run.sum(), (stop * (stop + 1) / 2) as i64);
+                let run = view.int_suffix();
+                assert_eq!(run.len(), n - 1 - stop, "n {n}, float at {stop}");
+                assert_eq!(run.first(), (stop + 1 < n).then_some(stop as i64 + 2));
+                let t = long(n, &[], &[stop]);
+                assert_eq!(t.array_view().non_nil_prefix(), stop);
+            }
+        }
+    }
+
+    #[test]
+    fn int_or_nil_runs_skip_nil_payloads() {
+        // Pooled array parts keep stale payloads under cleared tags.
+        let strings = Arena::new();
+        let mut pool = TablePool::default();
+        let mut dead = pool.alloc_table(8, 0);
+        dead.set_list(&strings, 8, &[Value::Integer(-1); 8], None)
+            .unwrap();
+        pool.recycle(&mut dead);
+        let mut t = pool.alloc_table(8, 0);
+        for i in [2, 3, 6] {
+            t.set_int(&strings, i, Value::Integer(10 * i), None)
+                .unwrap();
+        }
+        t.set_int(&strings, 8, Value::Float(0.5), None).unwrap();
+        let view = t.array_view();
+        let run = view.int_or_nil_prefix();
+        assert_eq!(run.len(), 7);
+        assert_eq!(run.sum_values(), 20 + 30 + 60);
+        assert_eq!(run.sum_keys(1), 2 + 3 + 6);
+        assert_eq!(view.live_key_sum(1), 2 + 3 + 6 + 8);
+        assert_eq!(view.range(4..8).live_key_sum(5), 6 + 8);
+        assert_eq!(view.non_nil_prefix(), 0);
+
+        let t = long(40, &[33], &[0, 15, 16, 31]);
+        let run = t.array_view().int_or_nil_prefix();
+        let live: Vec<i64> = (1..=33).filter(|k| ![1, 16, 17, 32].contains(k)).collect();
+        assert_eq!(run.len(), 33);
+        assert_eq!(run.sum_values(), live.iter().sum::<i64>());
+        assert_eq!(run.sum_keys(1), live.iter().sum::<i64>());
+    }
+
+    #[test]
+    fn integer_run_updates_rewrite_only_cells() {
+        let mut t = long(40, &[20], &[]);
+        let mut view = t.array_view_mut();
+        let mut run = view.int_prefix_mut();
+        assert_eq!((run.len(), run.get(19)), (20, 20));
+        run.map(|x| x.wrapping_mul(10));
+        let mut run = view.int_suffix_mut();
+        assert_eq!((run.len(), run.get(0)), (19, 22));
+        run.map(|x| x + 1);
+        let got = ints(t.array_view());
+        for (i, v) in got.iter().enumerate() {
+            let k = i as i64 + 1;
+            let want = match i {
+                0..20 => Some(10 * k),
+                20 => None,
+                _ => Some(k + 1),
+            };
+            assert_eq!(*v, want, "slot {i}");
+        }
+        assert_eq!(nums(t.array_view())[20], Some(0.5));
+
+        let mut t = mixed();
+        let mut view = t.array_view_mut();
+        let mut tail = view.range_mut(5..10);
+        let mut run = tail.int_prefix_mut();
+        assert_eq!(run.len(), 0);
+        run.map(|_| unreachable!());
+        assert_eq!(nums(t.array_view())[5], Some(6.5));
+    }
+
+    #[test]
+    fn writes_cover_sequences_fill_and_slots() {
+        let mut t = mixed();
+        let mut view = t.array_view_mut();
+        view.range_mut(0..8).set_int_sequence(i64::MAX - 1, 1);
+        let seen: Vec<Option<i64>> = view
+            .range_mut(8..10)
+            .iter_mut()
+            .rev()
+            .map(|mut slot| {
+                let old = int(slot.get());
+                slot.set(Value::Boolean(true));
+                old
+            })
+            .collect();
+        assert_eq!(seen, [Some(10), None]);
+        let wrapped = (0..8).map(|k| Some((i64::MAX - 1).wrapping_add(k)));
+        assert_eq!(
+            ints(t.array_view().range(0..8)),
+            wrapped.collect::<Vec<_>>()
+        );
+        assert!(
+            t.array_view()
+                .range(8..10)
+                .iter()
+                .all(|v| matches!(v, Value::Boolean(true)))
+        );
+
+        let mut view = t.array_view_mut();
+        view.range_mut(1..3).fill(Value::Float(0.5));
+        view.range_mut(4..7).set_int_sequence(30, -10);
+        assert_eq!(nums(t.array_view().range(1..3)), [Some(0.5), Some(0.5)]);
+        assert_eq!(
+            ints(t.array_view().range(3..8)),
+            [
+                Some(i64::MIN + 1),
+                Some(30),
+                Some(20),
+                Some(10),
+                Some(i64::MIN + 5)
+            ]
+        );
+    }
+}
+
+/// `Table::len_at_hint` (the inline `#` of `op_len`, #156) agrees with
+/// `Table::len` on the border and the hint it leaves, for arrays with holes,
+/// every hint, and with and without a hash part.
+#[test]
+fn len_at_hint_agrees_with_len() {
+    let strings = Arena::new();
+    let mut rnd: u32 = 0x9e37_79b9;
+    let mut next = || {
+        rnd ^= rnd << 13;
+        rnd ^= rnd >> 17;
+        rnd ^= rnd << 5;
+        rnd
+    };
+    let mut decided = 0;
+    for case in 0..4000 {
+        let asize = (next() % 12) as usize;
+        let values: Vec<Value> = (0..asize)
+            .map(|i| {
+                if next() % 4 == 0 {
+                    Value::Nil
+                } else {
+                    Value::Integer(i as i64 + 1)
+                }
+            })
+            .collect();
+        let mut t = Table::with_capacity(asize, usize::from(case % 3 == 0));
+        t.set_list(&strings, asize, &values, None).unwrap();
+        if case % 3 == 0 {
+            t.set_int(
+                &strings,
+                asize as i64 + 1 + (case % 2) as i64,
+                Value::Integer(9),
+                None,
+            )
+            .unwrap();
+        }
+        let hint = (next() as usize) % (asize + 2);
+        t.len_hint.set(hint as u32);
+        let fast = t.len_at_hint();
+        let fast_hint = t.len_hint.get();
+        t.len_hint.set(hint as u32);
+        let slow = t.len(1);
+        if let Some(n) = fast {
+            decided += 1;
+            assert_eq!(n, slow, "values {values:?}, hint {hint}");
+            assert_eq!(
+                fast_hint,
+                t.len_hint.get(),
+                "values {values:?}, hint {hint}"
+            );
+        }
+    }
+    assert!(decided > 1000, "only {decided} cases decided inline");
 }

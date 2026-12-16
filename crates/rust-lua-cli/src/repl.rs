@@ -1,47 +1,41 @@
-//! The read-eval-print loop (`doREPL` and its helpers in `lua.c`).
+//! The plain read-eval-print loop (`doREPL` in `lua.c`), on standard input and output.
 //!
-//! Each line is first compiled as `return <line>;` and, if that fails, as a
-//! statement, reading continuation lines while the syntax error says the
-//! chunk ends with `<eof>` (`addreturn`, `multiline`). On a terminal the
-//! lines are read with line editing and kept in a history file under the
-//! platform's data directory; without one the prompt is printed and the
-//! line read plainly, as `lua.c` does without a readline library.
+//! The REPL logic itself, shared with the full-screen interface, is in [`crate::session`]:
+//! each line is submitted first as `return <line>;` and then as a statement, and
+//! continuation lines are read while the chunk is incomplete. This module reads the lines:
+//! on a terminal with line editing and the history file ([`HistoryFile`]); without one it
+//! prints the prompt and reads the line plainly, as `lua.c` does without a readline library.
+//! Messages go to standard error ([`Stderr`]).
 //!
-//! Ctrl-C is handled by [`crate::run::Interrupts`]: it interrupts the
-//! chunk that is running, and at the prompt it abandons the line.
+//! Ctrl-C is handled by [`crate::run::Interrupts`]: it interrupts the chunk that is
+//! running, and at the prompt it abandons the line.
 
 use std::io::{BufRead, IsTerminal, Write};
-use std::path::PathBuf;
 
-use rust_lua::{Error, ErrorKind, Function, Lua, Value};
+use rust_lua::{Error, Function, Lua};
+use rustyline::history::FileHistory;
 
-use crate::run::{self, Interrupts};
+use crate::run::Interrupts;
+use crate::session::{self, HistoryFile, Messages, Stderr, Step};
 
-/// `> `: the default prompt (`LUA_PROMPT`).
-const PROMPT: &str = "> ";
-/// `>> `: the default continuation prompt (`LUA_PROMPT2`).
-const PROMPT2: &str = ">> ";
-
-/// Runs the REPL until end of input (`doREPL`); errors are printed without
-/// the program name and do not end it.
+/// Runs the REPL until end of input (`doREPL`); errors are printed without the program name
+/// and do not end it.
 ///
-/// `readline` is the value of `LUA_READLINELIB` (`None` if it is unset or
-/// `-E` ignores the environment). rust-lua has its own line editing and
-/// loads no readline library, so any value behaves like a library that
-/// fails to load in `lua.c`: a warning and lines read without editing.
+/// `readline` is the value of `LUA_READLINELIB` (`None` if it is unset or `-E` ignores the
+/// environment). rust-lua has its own line editing and loads no readline library, so any
+/// value behaves like a library that fails to load in `lua.c`: a warning and lines read
+/// without editing.
 pub fn run(lua: &mut Lua, interrupts: &Interrupts, readline: Option<&str>) {
     let mut reader = init_readline(lua, readline);
+    let mut messages = Stderr;
     loop {
-        match load_line(lua, &mut reader) {
+        match load_line(lua, &mut reader, &mut messages) {
             Read::Eof => break,
             Read::Interrupted => continue,
-            Read::Ready(Ok(function)) => {
-                match run::call_main::<Vec<Value>>(lua, interrupts, &function, ()) {
-                    Ok(values) => print_values(lua, values),
-                    Err(error) => run::report(None, &error),
-                }
+            Read::Ready(function) => {
+                let _ = session::run(lua, interrupts, &function, &mut messages);
             }
-            Read::Ready(Err(error)) => run::report(None, &error),
+            Read::Failed(error) => messages.error(&error.to_string()),
         }
     }
     reader.finish();
@@ -50,8 +44,8 @@ pub fn run(lua: &mut Lua, interrupts: &Interrupts, readline: Option<&str>) {
 }
 
 /// Chooses how lines are read (`lua_initreadline`). For a library named in
-/// `LUA_READLINELIB` it emits the reference's warning, in the same three
-/// pieces, so it shows only with `-W` or `warn("@on")`.
+/// `LUA_READLINELIB` it emits the reference's warning, in the same three pieces, so it shows
+/// only with `-W` or `warn("@on")`.
 fn init_readline(lua: &mut Lua, readline: Option<&str>) -> Reader {
     match readline {
         None => Reader::new(),
@@ -64,110 +58,46 @@ fn init_readline(lua: &mut Lua, readline: Option<&str>) -> Reader {
     }
 }
 
-/// What a line read from the REPL produced.
+/// What a chunk read from the REPL produced.
 enum Read {
-    /// A compiled chunk, or the error to report for it.
-    Ready(Result<Function, Error>),
+    /// A compiled chunk.
+    Ready(Function),
+    /// The error to report for the chunk.
+    Failed(Error),
     /// Ctrl-C at the prompt: the line is abandoned.
     Interrupted,
     /// End of input: the REPL ends.
     Eof,
 }
 
-/// `loadline`: reads one chunk (with continuation lines) and saves it in
-/// the history.
-fn load_line(lua: &mut Lua, reader: &mut Reader) -> Read {
+/// `loadline`: reads one chunk, with continuation lines while it is incomplete, and saves it
+/// in the history.
+fn load_line(lua: &mut Lua, reader: &mut Reader, messages: &mut dyn Messages) -> Read {
     let mut text = match reader.readline(lua, true) {
         Input::Line(line) => line,
         Input::Interrupted => return Read::Interrupted,
         Input::Eof => return Read::Eof,
     };
-    // `addreturn`: `return <line>;` first, silently falling back to the
-    // line as a statement (with continuation lines).
-    let compiled = match lua
-        .load(format!("return {text};").as_bytes())
-        .set_name("=stdin")
-        .into_function()
-    {
-        Ok(function) => Ok(function),
-        Err(_) => multiline(lua, reader, &mut text),
-    };
-    // The history keeps the line(s) as typed, not `return <line>;`.
-    reader.save(&text);
-    Read::Ready(compiled)
-}
-
-/// `multiline`: reads continuation lines while compiling `text` fails
-/// because the chunk is incomplete (its message ends with `<eof>`).
-fn multiline(lua: &mut Lua, reader: &mut Reader, text: &mut String) -> Result<Function, Error> {
-    check_local(text);
-    loop {
-        match lua.load(text.as_bytes()).set_name("=stdin").into_function() {
-            Ok(function) => return Ok(function),
-            Err(error) if incomplete(&error) => match reader.readline(lua, false) {
+    let mut step = session::submit(lua, &text, true, messages);
+    // `multiline`: more lines while the chunk is incomplete.
+    let read = loop {
+        match step {
+            Step::Ready(function) => break Read::Ready(function),
+            Step::Error(error) => break Read::Failed(error),
+            Step::Incomplete(error) => match reader.readline(lua, false) {
                 Input::Line(line) => {
                     text.push('\n');
                     text.push_str(&line);
+                    step = session::submit(lua, &text, false, messages);
                 }
                 // No more input: the incomplete chunk is the error.
-                Input::Eof | Input::Interrupted => return Err(error),
+                Input::Eof | Input::Interrupted => break Read::Failed(error),
             },
-            Err(error) => return Err(error),
-        }
-    }
-}
-
-/// Whether `error` is a syntax error for an incomplete statement, which
-/// says the chunk ends with `<eof>` (`incomplete`).
-fn incomplete(error: &Error) -> bool {
-    error.kind() == ErrorKind::Syntax && error.message().ends_with("<eof>")
-}
-
-/// Warns that `local` declarations do not survive lines (`checklocal`).
-fn check_local(line: &str) {
-    let trimmed = line.trim_start_matches([' ', '\t']);
-    if let Some(rest) = trimmed.strip_prefix("local") {
-        if rest.starts_with(' ') || rest.starts_with('\t') {
-            eprintln!("warning: locals do not survive across lines in interactive mode");
-        }
-    }
-}
-
-/// `l_print`: prints the results of a line by calling `print`.
-fn print_values(lua: &mut Lua, values: Vec<Value>) {
-    if values.is_empty() {
-        return;
-    }
-    let print = match lua.get_global::<Value>("print") {
-        Ok(Value::Function(function)) => function,
-        Ok(value) => {
-            eprintln!(
-                "error calling 'print' (attempt to call a {} value)",
-                value.type_name()
-            );
-            return;
-        }
-        Err(error) => {
-            eprintln!("error calling 'print' ({})", error.message());
-            return;
         }
     };
-    if let Err(error) = print.call::<()>(lua, values) {
-        eprintln!("error calling 'print' ({})", error.message());
-    }
-}
-
-/// The prompt for the first or a continuation line: `_PROMPT`/`_PROMPT2`,
-/// with `tostring` applied, else the default (`get_prompt`).
-fn prompt(lua: &mut Lua, first: bool) -> String {
-    let name = if first { "_PROMPT" } else { "_PROMPT2" };
-    let default = if first { PROMPT } else { PROMPT2 };
-    match lua.get_global::<Value>(name) {
-        Ok(Value::Nil) | Err(_) => default.to_string(),
-        Ok(value) => lua
-            .to_string(&value)
-            .unwrap_or_else(|_| default.to_string()),
-    }
+    // The history keeps the line(s) as typed, not `return <line>;`.
+    reader.save(&text);
+    read
 }
 
 /// What [`Reader::readline`] got.
@@ -180,14 +110,13 @@ enum Input {
     Eof,
 }
 
-/// How the REPL reads lines: with line editing and a history file on a
-/// terminal, plainly otherwise.
+/// How the REPL reads lines: with line editing and a history file on a terminal, plainly
+/// otherwise.
 enum Reader {
-    /// A terminal, with rustyline and the history file (if one could be
-    /// opened).
+    /// A terminal, with rustyline and the history file.
     Terminal {
-        editor: Box<rustyline::DefaultEditor>,
-        history: Option<PathBuf>,
+        editor: Box<rustyline::Editor<(), FileHistory>>,
+        history: HistoryFile,
     },
     /// A pipe or a file: print the prompt and read a line.
     Plain,
@@ -199,26 +128,19 @@ impl Reader {
         if !std::io::stdin().is_terminal() {
             return Reader::Plain;
         }
-        let mut editor = match rustyline::DefaultEditor::new() {
-            Ok(editor) => editor,
-            Err(_) => return Reader::Plain,
-        };
-        let history = history_path();
-        if let Some(path) = &history {
-            if let Some(parent) = path.parent() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-            let _ = editor.load_history(path);
-        }
-        Reader::Terminal {
-            editor: Box::new(editor),
-            history,
+        let history = HistoryFile::locate();
+        match rustyline::Editor::with_history(rustyline::Config::default(), history.load()) {
+            Ok(editor) => Reader::Terminal {
+                editor: Box::new(editor),
+                history,
+            },
+            Err(_) => Reader::Plain,
         }
     }
 
     /// Prompts and reads a line.
     fn readline(&mut self, lua: &mut Lua, first: bool) -> Input {
-        let prompt = prompt(lua, first);
+        let prompt = session::prompt(lua, first);
         match self {
             Reader::Terminal { editor, .. } => match editor.readline(&prompt) {
                 Ok(line) => Input::Line(line),
@@ -245,52 +167,21 @@ impl Reader {
         }
     }
 
-    /// Saves a non-empty line in the history (`lua_saveline`).
-    fn save(&mut self, line: &str) {
-        if line.is_empty() {
-            return;
-        }
+    /// Keeps a chunk in the history (`lua_saveline`).
+    fn save(&mut self, text: &str) {
         if let Reader::Terminal { editor, .. } = self {
-            let _ = editor.add_history_entry(line);
+            session::save_line(editor.history_mut(), text);
         }
     }
 
-    /// Writes the history file back and leaves the terminal in a sane
-    /// state.
+    /// Writes the history file back.
     fn finish(self) {
         if let Reader::Terminal {
             mut editor,
-            history: Some(path),
+            history,
         } = self
         {
-            let _ = editor.save_history(&path);
+            history.save(editor.history_mut());
         }
     }
-}
-
-/// The persistent history file, under the platform's data directory:
-/// `$XDG_DATA_HOME/rust-lua/history` (or `~/.local/share`) on Unix,
-/// `~/Library/Application Support/rust-lua/history` on macOS and
-/// `%APPDATA%\rust-lua\history` on Windows.
-fn history_path() -> Option<PathBuf> {
-    data_dir().map(|dir| dir.join("rust-lua").join("history"))
-}
-
-/// The platform's data directory (`XDG_DATA_HOME`, `~/Library/Application
-/// Support`, or `%APPDATA%`).
-#[cfg(target_os = "macos")]
-fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("HOME").map(|home| PathBuf::from(home).join("Library/Application Support"))
-}
-
-#[cfg(target_os = "windows")]
-fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("APPDATA").map(PathBuf::from)
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "windows")))]
-fn data_dir() -> Option<PathBuf> {
-    std::env::var_os("XDG_DATA_HOME")
-        .map(PathBuf::from)
-        .or_else(|| std::env::var_os("HOME").map(|home| PathBuf::from(home).join(".local/share")))
 }

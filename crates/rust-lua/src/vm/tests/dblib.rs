@@ -1185,3 +1185,63 @@ print(ok, e, n, done)"#,
         None,
     );
 }
+
+/// `OP_TFORCALL` runs the following `OP_TFORLOOP` without a hook check
+/// (`l_tforloop` in `lvm.c`), so count hooks see one instruction per
+/// generic `for` step, as in `lua5.5` (#132). A yield inside the iterator
+/// resumes through `luaV_finishOp`, and `OP_TFORLOOP` is fetched normally
+/// then. Line events are unchanged.
+#[test]
+fn count_hooks_over_generic_for_loops() {
+    check_dblib(
+        r#"local function count(n, f)
+  local c = 0
+  debug.sethook(function() c = c + 1 end, "", n)
+  f()
+  debug.sethook()
+  return c
+end
+local t = {}
+for i = 1, 20 do t[i] = i end
+local h = {a = 1, b = 2, c = 3, d = 4, e = 5}
+local function luaiter(s, i) if i < s then return i + 1 end end
+local cases = {
+  {"ipairs", function() local s = 0 for _, v in ipairs(t) do s = s + v end end},
+  {"pairs", function() local s = 0 for _, v in pairs(h) do s = s + v end end},
+  {"next", function() local s = 0 for _, v in next, t do s = s + v end end},
+  {"lua", function() local s = 0 for i in luaiter, 20, 0 do s = s + i end end},
+}
+for _, n in ipairs({1, 2, 7}) do
+  for _, case in ipairs(cases) do
+    print(case[1], n, count(n, case[2]))
+  end
+end
+local co = coroutine.wrap(function()
+  local c = 0
+  debug.sethook(function() c = c + 1 end, "", 1)
+  for _ in function(_, k)
+    coroutine.yield()
+    if k < 5 then return k + 1 end
+  end, nil, 0 do
+  end
+  debug.sethook()
+  return c
+end)
+local r
+repeat r = co() until r
+print("yielding", r)
+local lines = {}
+debug.sethook(function(_, l) lines[#lines + 1] = l end, "l")
+for _, v in ipairs({1, 2}) do
+  local x = v
+end
+for i in luaiter, 2, 0 do
+  local y = i
+end
+debug.sethook()
+local out = "" for _, l in ipairs(lines) do out = out .. " " .. l end
+print("lines" .. out)"#,
+        "ipairs\t1\t52\npairs\t1\t22\nnext\t1\t52\nlua\t1\t115\nipairs\t2\t26\npairs\t2\t11\nnext\t2\t26\nlua\t2\t57\nipairs\t7\t16\npairs\t7\t6\nnext\t7\t16\nlua\t7\t37\nyielding\t55\nlines 39 40 39 40 39 41 42 11 43 42 11 43 42 11 44 45\n",
+        None,
+    );
+}

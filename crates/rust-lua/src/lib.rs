@@ -47,7 +47,8 @@ mod vm;
 pub use api::OpcodeStats;
 pub use api::{
     AnyUserData, Chunk, Error, ErrorKind, FromLua, FromLuaMulti, Function, InterruptHandle,
-    IntoLua, IntoLuaMulti, Lua, LuaBuilder, StdLib, Table, UserData, UserDataMethods, Value,
+    IntoLua, IntoLuaMulti, Lua, LuaBuilder, StdLib, Table, Thread, UserData, UserDataMethods,
+    Value,
 };
 
 /// The version of this crate.

@@ -1,4 +1,5 @@
 /target/
+/examples/*/target/
 # Cargo home used by GitLab CI
 /.cargo-home/
 # Pinned downloads (Lua test suite, cargo-nextest), cached by CI

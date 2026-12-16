@@ -69,6 +69,8 @@ fails.
 Options:
   --lua <PATH>       Interpreter to test (default: build and use `rust-lua`)
   --release          Build and test the release build of `rust-lua`
+  --features <LIST>  Comma-separated Cargo features passed to `rust-lua-cli`
+                     when building from source (cannot be used with --lua)
   --coverage         Build `rust-lua` instrumented and write the line coverage of
                      the run to target/coverage/lua-tests/{cobertura.xml,lcov.info},
                      then print `Total line coverage: NN.N%` (needs llvm-tools;
@@ -88,6 +90,7 @@ type Result<T> = std::result::Result<T, String>;
 struct Options {
     lua: Option<PathBuf>,
     release: bool,
+    features: Option<String>,
     coverage: bool,
     soft: bool,
     port: bool,
@@ -101,6 +104,7 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
     let mut opts = Options {
         lua: None,
         release: false,
+        features: None,
         coverage: false,
         soft: false,
         port: false,
@@ -129,6 +133,10 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
                 opts.cache_dir = Some(PathBuf::from(path));
             }
             "--release" => opts.release = true,
+            "--features" => {
+                let list = args.next().ok_or("--features needs a feature list")?;
+                opts.features = Some(list);
+            }
             "--coverage" => opts.coverage = true,
             "--soft" => opts.soft = true,
             "--port" => opts.port = true,
@@ -148,6 +156,15 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
         if let Some(lua) = &opts.lua {
             return Err(format!(
                 "--coverage needs the interpreter built from source, so it cannot be combined \
+                 with --lua {}\n\n{USAGE}",
+                lua.display()
+            ));
+        }
+    }
+    if opts.features.is_some() {
+        if let Some(lua) = &opts.lua {
+            return Err(format!(
+                "--features builds the interpreter from source, so it cannot be combined \
                  with --lua {}\n\n{USAGE}",
                 lua.display()
             ));
@@ -386,17 +403,65 @@ fn interpreter(opts: &Options, root: &Path, env: Option<&[(String, String)]>) ->
         }
         return fs::canonicalize(lua).map_err(|e| format!("cannot find {}: {e}", lua.display()));
     }
-    build_cli(root, if opts.release { "release" } else { "dev" }, env)
+    build_cli_with_features(
+        root,
+        if opts.release { "release" } else { "dev" },
+        opts.features.as_deref(),
+        env,
+    )
 }
 
 /// Builds the `rust-lua` CLI with the Cargo `profile` (`dev`, `release`,
-/// `profiling`, ...) and returns the absolute path of the binary. With `env`,
-/// the build is instrumented for coverage and its paths are remapped to the
-/// workspace root.
-pub(crate) fn build_cli(
+/// `profiling`, ...), optionally enabling `features` on `rust-lua-cli`, and
+/// returns the absolute path of the binary. With `env`, the build is
+/// instrumented for coverage and its paths are remapped to the workspace root.
+pub(crate) fn build_cli_with_features(
     root: &Path,
     profile: &str,
+    features: Option<&str>,
     env: Option<&[(String, String)]>,
+) -> Result<PathBuf> {
+    build(root, profile, features, env, None)
+}
+
+/// The function alignment of benchmark builds, in bytes (#146): with it, a
+/// change that leaves a hot function's instructions alone cannot move its
+/// loops across cache lines or decoder windows and change its timing.
+pub(crate) const BENCH_FUNCTION_ALIGN: u32 = 64;
+
+/// The `RUSTFLAGS` of a build whose functions start on `bytes`-byte
+/// boundaries: `existing` (the environment's `RUSTFLAGS`), then
+/// `-C llvm-args=-align-all-functions=<log2 bytes>`.
+pub(crate) fn align_rustflags(existing: Option<&str>, bytes: u32) -> String {
+    let flag = format!(
+        "-C llvm-args=-align-all-functions={}",
+        bytes.trailing_zeros()
+    );
+    match existing.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(existing) => format!("{existing} {flag}"),
+        None => flag,
+    }
+}
+
+/// Like [`build_cli_with_features`] for a benchmark: with `align` (bytes, a
+/// power of two), every function is aligned to it ([`align_rustflags`]) and
+/// the build goes to its own target directory, `target/align-<bytes>/`, so
+/// that ordinary builds keep their artifacts.
+pub(crate) fn build_cli_aligned(
+    root: &Path,
+    profile: &str,
+    features: Option<&str>,
+    align: Option<u32>,
+) -> Result<PathBuf> {
+    build(root, profile, features, None, align)
+}
+
+fn build(
+    root: &Path,
+    profile: &str,
+    features: Option<&str>,
+    env: Option<&[(String, String)]>,
+    align: Option<u32>,
 ) -> Result<PathBuf> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let mut build = Command::new(cargo);
@@ -404,9 +469,19 @@ pub(crate) fn build_cli(
         .current_dir(root)
         .args(["build", "--package", "rust-lua-cli", "--bin", "rust-lua"])
         .args(["--profile", profile]);
+    if let Some(features) = features {
+        build.args(["--features", features]);
+    }
     if let Some(env) = env {
         coverage::apply_env(&mut build, env);
         build.env("RUSTFLAGS", coverage::remap_flags(root));
+    }
+    let mut target = target_dir(root);
+    if let Some(bytes) = align {
+        let existing = std::env::var("RUSTFLAGS").ok();
+        build.env("RUSTFLAGS", align_rustflags(existing.as_deref(), bytes));
+        target = target.join(format!("align-{bytes}"));
+        build.arg("--target-dir").arg(&target);
     }
     let status = build
         .status()
@@ -417,7 +492,7 @@ pub(crate) fn build_cli(
     // Cargo puts the `dev` profile into `target/debug`, every other into a
     // directory of the profile's name.
     let dir = if profile == "dev" { "debug" } else { profile };
-    let binary = target_dir(root)
+    let binary = target
         .join(dir)
         .join(format!("rust-lua{}", std::env::consts::EXE_SUFFIX));
     fs::canonicalize(&binary).map_err(|e| format!("cannot find {}: {e}", binary.display()))
@@ -662,6 +737,22 @@ mod tests {
     use super::*;
 
     #[test]
+    fn aligned_builds_append_to_rustflags() {
+        let flag = "-C llvm-args=-align-all-functions=6";
+        assert_eq!(align_rustflags(None, 64), flag);
+        assert_eq!(align_rustflags(Some("  "), 64), flag);
+        assert_eq!(
+            align_rustflags(Some("-C target-cpu=native "), 64),
+            format!("-C target-cpu=native {flag}")
+        );
+        assert_eq!(
+            align_rustflags(None, 32),
+            "-C llvm-args=-align-all-functions=5"
+        );
+        assert!(BENCH_FUNCTION_ALIGN.is_power_of_two());
+    }
+
+    #[test]
     fn skip_list_parses_files_and_reasons() {
         let text = "# comment\n\nall.lua   driver script\n  heavy.lua\tnot run by all.lua  \n";
         let skips = parse_skip_list(text).unwrap();
@@ -780,6 +871,24 @@ mod tests {
 
         let err =
             parse_args(vec!["--coverage".into(), "--lua".into(), "lua5.5".into()]).unwrap_err();
+        assert!(err.contains("--lua lua5.5"), "{err}");
+    }
+
+    #[test]
+    fn features_parses_and_rejects_an_external_interpreter() {
+        let opts = parse_args(vec!["--features".into(), "jit".into()])
+            .unwrap()
+            .unwrap();
+        assert_eq!(opts.features.as_deref(), Some("jit"));
+        assert!(USAGE.contains("--features"));
+
+        let err = parse_args(vec![
+            "--features".into(),
+            "jit".into(),
+            "--lua".into(),
+            "lua5.5".into(),
+        ])
+        .unwrap_err();
         assert!(err.contains("--lua lua5.5"), "{err}");
     }
 

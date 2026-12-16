@@ -230,3 +230,94 @@ print(pcall(os.time, w))"###,
         );
     });
 }
+
+/// Threaded-VM cold slow paths (`op_setupval_slow`, `op_gettable_slow`) must
+/// tail-dispatch in constant native stack (#128).
+///
+/// Each loop runs 100 000 iterations on a 2 MiB thread: any non-tail
+/// `dispatch` leaks ~80–140 bytes per iteration (~8–14 MiB total) and aborts
+/// in release builds.
+#[test]
+fn hot_loop_slow_paths() {
+    on_small_stack(|| {
+        check_cli(
+            r###"local s = 0
+local function f1() for i = 1, 100000 do s = i end end
+f1()
+print("for", s)
+
+s = 0
+local function f2() for i = 1, 100000 do s = s + i end end
+f2()
+print("sum", s)
+
+s = 0
+local function f3() local i = 1 while i <= 100000 do s = i i = i + 1 end end
+f3()
+print("while", s)
+
+s = 0
+local function f4() local i = 1 repeat s = i i = i + 1 until i > 100000 end
+f4()
+print("repeat", s)
+
+s = 0
+local ok = pcall(function() for i = 1, 100000 do s = i end end)
+print("pcall", ok, s)
+
+local f5
+do
+  local closed = {}
+  local val = {}
+  f5 = function() for i = 1, 100000 do closed = val end return closed == val end
+end
+print("closed", f5())
+
+local u1, u2, u3 = 1, 2, 0
+local function f6()
+  local _ = u1 + u2
+  for i = 1, 100000 do u3 = i end
+end
+f6()
+print("uv3", u3)
+
+local setter
+local co = coroutine.create(function()
+  local x = 0
+  setter = function() for i = 1, 100000 do x = i end end
+  coroutine.yield()
+  return x
+end)
+assert(coroutine.resume(co))
+setter()
+local cok, cval = coroutine.resume(co)
+print("coro", cok, cval)
+
+local join = debug.upvaluejoin
+local function sameframe()
+  local cur = 0
+  local function f()
+    local y = 0
+    local function h() return y end
+    join(f, 3, h, 1)
+    for i = 1, 100000 do cur = i end
+    return y
+  end
+  return f()
+end
+print("sameframe", sameframe())
+
+local tbl = { k = 3 }
+local key = "k"
+local miss = "missing"
+local total = 0
+for i = 1, 100000 do
+  total = total + tbl[key]
+  local _ = tbl[miss]
+end
+print("gettable", total)"###,
+            "for\t100000\nsum\t5000050000\nwhile\t100000\nrepeat\t100000\npcall\ttrue\t100000\nclosed\ttrue\nuv3\t100000\ncoro\ttrue\t100000\nsameframe\t100000\ngettable\t300000\n",
+            None,
+        );
+    });
+}

@@ -398,6 +398,607 @@ yet swept is resurrected (`changewhite` in `internshrstr`). Time, interleaved ag
 and `tables` unchanged. Instructions moved little (`strings` −0.7%, `gc` +2.0%): the walk was
 mostly cache misses.
 
+## #148: cross-closure calls, tail calls and returns
+
+#148 speeds up Lua-to-Lua calls, tail calls and returns between different closures in the threaded
+interpreter (`vm/threaded.rs`). `State` keeps a 128-entry direct-mapped `closure_cache`
+(`CachedClosure`, cleared on GC and `debug.upvaluejoin`), `FastState` holds `(cl, proto, uv0, uv1)`
+directly instead of indirecting through `Frame`, `op_call_other` (the out-of-line path of `op_call`
+for a callee that is not the running closure) starts with a `closure_cache` hit and pushes the
+frame without `Vec::grow_one`, `op_tailcall` uses `closure_cache` and outlines `narg > 2` and
+misses to `#[cold] op_tailcall_slow`, and `finish_return_other_caller` restores a cached caller.
+`op_call` keeps only the self-call inline: with the cache hit inline too, `fib` took 5–10% more
+cycles in builds with 32-, 64- and 128-byte function alignment (more branch mispredictions on the
+self-call and return path), against 3% now.
+
+Measured with `LC_ALL=C perf stat -x, -e instructions:u` (net instructions per operation):
+
+| Microbenchmark | `lua5.5` | Before (default) | After (default) | Before (`jit`) | After (`jit`) |
+|---|---:|---:|---:|---:|---:|
+| Call to another function (`rc_luafn − rc_typebase`, /1M) | 189 | 369 | 296 (−20%) | 374 | 301 (−20%) |
+| 51 calls + 50 tail calls (`cl_compose − empty`, /100k) | 19,085 | 32,339 | 26,015 (−20%) | 32,601 | 26,276 (−19%) |
+| Method calls (`me_method − me_setup`, /1M) | 1,079 | 1,602 | 1,480 (−8%) | 1,613 | 1,491 (−8%) |
+| 3-level `__index` method (`me_inherit − empty`, /1M) | 563 | 902 | 829 (−8%) | 908 | 835 (−8%) |
+
+Fixed-seed instructions (#129's method, median of seeds 1–3) against `c959999`: `closures` 0.918×
+(0.922× with `jit`), `spectralnorm` 0.913× (0.913×), `fib` 0.951× (0.951×), `binarytrees` 0.987×
+(0.983×); the highest are `gc` 1.013× (1.011×), `coroutines` 1.010× (1.010×) and `sort` 1.007×
+(1.007×), which enter `exec_threaded` from Rust millions of times and pay its larger entry. In the
+default build `bench/jit/for_ipairs`, `for_next` and `for_pairs` run 1.019–1.022× for the same
+reason: their Rust iterators leave the threaded interpreter on every iteration (#149 removes that
+exit). Cycles (`perf stat -e cycles:u`, function alignment 64, median of 7, default build):
+`closures` 0.921×, `spectralnorm` 0.921×, `methods` 0.985×, `coroutines` 0.982×, `fib` 1.030×,
+`sort` 1.040×.
+
+What keeps a call above Lua 5.5.1's 189 instructions (fixed-seed callgrind of `rc_luafn` minus
+`rc_typebase`, per call, default build after #148):
+
+| Part | Instructions |
+|---|---:|
+| `op_call`: decode, not the running closure, tail call to `op_call_other` | 28 |
+| `op_call_other`: closure-cache lookup, stack-limit and frame-capacity checks, `CallInfo` push | 97 |
+| `op_return1`: result copy, frame pop, caller lookup | 59 |
+| `exec_threaded`: two register-window switches (call and return) | 52 |
+| `finish_return_other_caller`: caller's closure from the stack, cache lookup, `code`/`k` reload | 30 |
+| two `OP_MOVE` (the function and its argument), as in Lua 5.5.1 | 30 |
+
+The window switch is the structural part. Each handler works on `&mut [Value; 256]`, the 256
+registers above the frame's base, which is what lets the handlers index registers without bounds
+checks in safe Rust. A frame change has to leave `dispatch`, slice the stack again at the new base
+and enter `dispatch` again, about 26 instructions per switch; `lvm.c` only moves `base`. Without
+`unsafe` (forbidden in this crate) the alternatives are a bounds check on every register access,
+which costs more on every instruction than the switch costs per call, or keeping caller and callee
+in one window, which only fits calls whose frames end within the 256 slots. The remaining
+difference is the bookkeeping that `luaD_precall`/`luaD_poscall` do with raw pointers and the
+threaded interpreter does with checked `Vec` operations and handle lookups. The owner decides
+whether the gate stands (#147's rule).
+
+Dropped experiments: a 4-entry `SavedCaller` stack on `FastState` (+9 instructions on `rc_luafn`,
++1,109 on `cl_compose` because pushing the saved caller cost more than `finish_return_other_caller`
+saved), unifying the self-call and `closure_cache` branches in `op_call`/`op_tailcall` through
+`Option<&CachedClosure>` (+3 on `rc_luafn`, +654 on `cl_compose`, +2% on `fib` from extra register
+pressure), populating `closure_cache` unconditionally inside `load_frame` (+4.7% on `sort` and
+`coroutines`, which enter `exec_threaded` millions of times without making Lua-to-Lua calls), the
+closure-cache hit inline in `op_call` (279 instead of 296 instructions per call, but `fib` +5–10%
+cycles across three function alignments), and an `op_return1` that tested `nresults <= 1` first and
+outlined the nil padding (120M more `fib` instructions and about 3% more cycles than the
+`nresults == 1` test first).
+
+## #152: appends to a table's array part
+
+Fill `for i = 1, 300000 do t[i] = (i * 7919) % 300007 end` into a new table, fixed seed,
+`perf stat -e instructions:u` per element minus an empty script; "store" is the fill minus the same
+loop with `s = s + …` instead of the store:
+
+| | Lua 5.5.1 | before | after |
+|---|---:|---:|---:|
+| fill, default build | 179 | 324 | 215 |
+| store (beyond an `OP_ADD`) | 33 | 142 | 48 |
+| loop, `OP_MULK`, `OP_MODK`, `OP_ADD` | 146 | 182 | 167 |
+| fill, `jit` build | 179 | 241 | 241 |
+
+- **Appends inside the array part.** After a rehash the array part is a power of two, so most
+  appends land in a nil slot inside it. The threaded `OP_SETTABLE`/`OP_SETI` fast path
+  (`Table::set_existing_array_nocoll`) wrote only over non-nil slots, so every such append took
+  `op_settable_slow` and the heap's checked setter. It now also writes a nil slot of a table
+  without a metatable, the rule `array_set_int` already applies. A table with a metatable still
+  takes the slow path, which consults `__newindex`.
+- **`OP_MODK` and `OP_MOD`.** The float cases call `fmod`, and with them inline every integer
+  modulo saved and restored six callee-saved registers. They now run in `op_modk_float` and
+  `op_mod_float`, which take a handler's arguments so the calls stay tail calls (a helper with
+  seven arguments overflowed the Rust stack in long float loops).
+- **What remains.** The store costs 15 instructions more than in Lua 5.5.1: the arena lookup with
+  its generation check, the array layout's capacity assertion in `ArrayStorage::view_mut`, and
+  five saved registers (the handler's arguments occupy six of the nine scratch registers). The
+  loop and arithmetic cost 21 more; many hot handlers save five to seven registers on entry
+  (`op_seti`, `op_eqk`, `op_len`, `op_getfield`, `op_setfield`, `op_self`, `op_gettabup`,
+  `op_call`), which is general handler work, not append work.
+- **`jit`.** The hot-loop tier compiles the fill to its general IR (`hotloop::array::exec_general`,
+  one element at a time, #137), which takes 219 instructions per element by itself, and its
+  appends copy more on growth (14 `memcpy` instructions per element against 2 in the interpreter).
+  Closing this gap is jit-tier work.
+
+Fixed-seed instructions against `1ec0e3a` (default build; `jit` within 0.996–1.0002×): `tables`
+0.946×, `loops` 0.965×, `coroutine_loops` 0.933×, `sort` 0.990×, `jit/repeat_loop` 0.894×,
+`jit/co_for_loop` 0.897×; no workload above 1.0002×.
+
+## #116: Lua functions called from Rust
+
+A Lua function called from Rust (a `table.sort` comparator, a `gsub` replacement function, a
+metamethod, a `pcall` body) went `State::call` → `precall` → `execute` → `load_frame` →
+`run_fast_step` → `exec_threaded` and back, and that entry cost more than a short function's body.
+`State::call_lua_fresh` now pushes the frame of a cached closure and runs it in the threaded
+interpreter directly; a return of at most one result ends there, and any other exit goes to
+`execute_from` as its pending exit (`docs/vm.md`).
+
+Comparator sort `table.sort(t, function(a, b) return a > b end)` over 300,000 integers (5,963,197
+comparator calls), fixed seed, `instructions:u` of the sort minus the run that only fills the
+table, per comparator call:
+
+| | Lua 5.5.1 | master `96447f8` | #116 |
+|---|---:|---:|---:|
+| whole comparator call | 382 | 672 | 491 |
+
+Where the 491 go (callgrind, per comparator call):
+
+| Part | Lua 5.5.1 | #116 |
+|---|---:|---:|
+| entry: C-call count, closure-cache lookup, checks, `CallInfo` push, `Frame`/`FastCtx`/`FastState` set-up, window split (`State::call`, `luaD_precall`) | 53 + the entry of `luaV_execute` | 188 |
+| `sort_comp`: argument copies, the call, the result | 66 + `lua_pushvalue` 36 | 65 |
+| return: `op_return1` and `return_fresh_or_bail` | in `luaV_execute` | 63 |
+| comparator body (`OP_LT`, `OP_JMP`, `OP_LFALSESKIP`, `OP_LOADTRUE`) | in `luaV_execute` (122 with entry and return) | 48 |
+| `table.sort` accesses (`geti`, `seti`, `auxsort`) | 105 (with `index2value`) | 127 |
+
+`bench/callbacks.lua` by part (millions of instructions, fixed seed):
+
+| Part | Lua 5.5.1 | master | #116 |
+|---|---:|---:|---:|
+| comparator sort | 2,330 | 4,106 | 3,033 |
+| `gsub` with a function | 622 | 690 | 655 |
+| `__index` function | 438 | 1,200 | 1,028 |
+| `__lt` function | 196 | 427 | 376 |
+| `pcall` of a Lua function | 801 | 1,188 | 1,022 |
+
+Wall clock (`taskset -c 2`, interleaved, median of 9, seconds):
+
+| Workload | Lua 5.5.1 | 2.0.0 | master | #116 |
+|---|---:|---:|---:|---:|
+| comparator sort | 0.220 | 0.324 | 0.361 | 0.293 |
+| `bench/callbacks.lua` | 0.391 | 0.576 | 0.651 | 0.563 |
+| `bench/sort.lua` | 0.800 | 1.141 | 1.152 | 0.977 |
+
+- **What keeps the call above Lua 5.5.1.** The entry still sets up the threaded interpreter's
+  state for every call: about 45 stores for `Frame`, `FastCtx` and `FastState` (the frame fields
+  are written to `Frame` and copied into `FastState`), the 256-slot window split, and six saved
+  registers in `State::call`. `luaV_execute` keeps the equivalent in registers. Removing the copies
+  means `FastState` owning its frame and context instead of referencing them, a change to every
+  handler (`vm.s.f`, `vm.s.ctx`); together with #156 (register saves in hot handlers) that is the
+  next step.
+- **Functions called once from Rust** (a coroutine body, a `pcall` of a new closure) are not in
+  `closure_cache` and take the general path. A function is cached on its second miss in its cache
+  slot (`State::fresh_miss`), so one-shot closures cost a compare and a store, and two
+  alternating metamethods are both cached.
+- **`execute_from`'s pending exit** is a reference tested once per frame and once per fast step
+  (a by-value `Option<(Frame, FastExit)>` cost `coroutines` 2.1% more instructions; now 1.5%).
+
+Fixed-seed instructions (#129's method) against master `96447f8`: `sort` 0.755× (0.754× with
+`jit`), `callbacks` 0.804× (0.828×), `methods` 0.985× (0.984×); the highest are `coroutines`
+1.015× (1.009×), `jit/for_ipairs` 1.010× in the default build, `binarytrees` 1.009× (1.005×), and
+`jit/for_next` and `jit/for_pairs` 1.009× in the default build (their Rust iterators leave the
+threaded interpreter on every iteration, and each re-entry passes the pending-exit test).
+
+## #151: coroutine switches and creation
+
+Per operation, fixed seed, `instructions:u` minus an empty script (the scripts are in #147):
+
+| Operation | Lua 5.5.1 | master `47aa557` | #151 | #151 `jit` |
+|---|---:|---:|---:|---:|
+| resume/yield round trip | 1,113 | 1,676 | 1,677 | 1,681 |
+| generator value (`coroutine.wrap`) | 883 | 1,529 | 1,530 | 1,552 |
+| short-lived `coroutine.wrap(f)(i)` | 2,692 | 3,913 | 3,619 | 3,620 |
+
+- **Collector steps.** A short-lived coroutine is mostly allocation, so a collector step runs about
+  every six of them (here a young collection each time). Each step emptied all 64 `proto_cache` and
+  128 `closure_cache` slots (about 1,350 instructions) and allocated three root lists. The caches
+  now record their populated slots in bit masks (`proto_cache_filled`, `closure_cache_filled`), and
+  the root lists live in `State::gc_extra_roots` and `gc_thread_roots`: 294 instructions less per
+  coroutine. Clearing the running stack's dead part (`Thread::clear_dead`, about 300 per step) stays:
+  in generational mode every step is a young collection with an atomic phase, which is where
+  `traversethread` clears it too; Lua 5.5.1's main stack is just smaller.
+- **What keeps the switch above Lua 5.5.1.** `State::resume` itself (argument and result moves, two
+  `Thread` swaps, the arena lookups, `try_prep_fast_yield_resume`) runs about 350 instructions per
+  round trip, close to Lua 5.5.1's `auxresume`, `lua_resume`, `resume`, `unroll`,
+  `luaD_rawrunprotected` and `setjmp`/`longjmp` (about 320). The gap is elsewhere: `coroutine.resume`
+  and `coroutine.yield` are Rust functions, so each leaves the threaded interpreter and re-enters it
+  (`execute_from` on both threads and two `exec_threaded` entries, about 660 per round trip against
+  about 230 in `luaD_precall`, `luaD_poscall` and the `luaV_execute` entries). #149 removes these exits
+  for Rust functions. The four field lookups of `coroutine.resume`/`coroutine.yield` add about 120
+  (`op_gettabup` and `op_getfield` at 85–90 each, against `luaH_getshortstr` at 23), the handler
+  costs #156 is about.
+
+Wall clock (`taskset -c 2`, interleaved, median of 9, seconds):
+
+| Workload | Lua 5.5.1 | master | #151 |
+|---|---:|---:|---:|
+| `bench/coroutines.lua` | 0.552 | 0.688 | 0.681 |
+| short-lived `coroutine.wrap` (300,000) | 0.072 | 0.115 | 0.101 |
+| `bench/gc.lua` | 0.887 | 0.522 | 0.510 |
+
+Fixed-seed instructions (#129's method) against master `47aa557`: `gc` 0.989× (0.988× with `jit`),
+`coroutines` 0.990×, `methods` 0.991× (0.989×); no workload above 1.000×.
+
+## #149: Rust functions called from Lua
+
+Per operation, fixed seed, `instructions:u` minus the setup script (the scripts are in #147):
+
+| Operation | Lua 5.5.1 | master `63d9a52` | #149 | #149 `jit` |
+|---|---:|---:|---:|---:|
+| `type(i)` (per call) | 258 | 655 | 221 | 222 |
+| `setmetatable({}, mt)` (per call) | 333 | 593 | 316 | 316 |
+| `pcall(function(x) return x end, i)` (per iteration) | 1,104 | 1,496 | 1,512 | 1,514 |
+| the same, `error` every third call (per iteration) | 2,132 | 2,488 | 2,502 | 2,514 |
+
+- **Leaf built-ins run in place** (`docs/vm.md`, "Direct-threaded release interpreter"). `type`,
+  `rawequal`, `rawlen`, `rawget`, `setmetatable` on a table without a metatable and
+  `math.sqrt`/`abs`/`floor`/`ceil` never left the threaded interpreter for a reason of their own:
+  each exit (`FastExit::RustCall`, `execute_from`, `precall_rust_fast`, a `CallInfo`, a collector
+  check, `run_fast_step` rebuilding `FastCtx` and `exec_threaded` rebuilding `FastState`) cost about
+  400 instructions around a function body of 20 to 60. `op_call` now finds these built-ins by their
+  arena index and runs them on the registers. `type` returns interned names instead of creating its
+  result string on every call, and setting a metatable tests the table's color before the write
+  barrier, as `luaC_objbarrier` does (it reached that test through `object_barrier` and `color_of`,
+  about 40 instructions).
+- **What remains of `setmetatable({}, mt)`** is mostly reading the global: `op_gettabup` costs 99
+  instructions against about 35 in Lua 5.5.1, the handler cost #156 is about.
+- **Every other Rust function still leaves the threaded interpreter**, now 7 to 11 instructions
+  dearer for the lookup (`coroutines` runs 1.4% more instructions, `pcall` 1%). A general Rust
+  function takes `&mut State`, while the threaded interpreter holds the heap, the stack, the frames
+  and the borrowed `FastCtx` fields as disjoint borrows for its whole run: in safe Rust the call has
+  to end that run and start a new one. Per `pcall` iteration that is `execute_from` (about 210
+  instructions), `State::call` (190) and two `exec_threaded` entries (95), against Lua 5.5.1's
+  `luaD_precall`, `luaD_poscall` and `luaV_execute` re-entry. Running `pcall` (and
+  `coroutine.resume`/`yield`) in place would need protected frames that the threaded interpreter
+  handles itself, with error unwinding to such a frame inside `execute_from`'s loop instead of
+  through `State::call`'s `Result`, and continuations for yields across them: a redesign of the
+  error path, left out of #149.
+
+Fixed-seed instructions of every workload against master `63d9a52` (#129's method), default build
+and `jit`: `nbody` 0.927× and 0.927× (`math.sqrt`), `gc` 0.981× and 0.981×, `coroutines` 1.014× and
+1.014×, all others between 0.995× and 1.006×.
+
+## #150: metamethods
+
+Per operation, fixed seed, `instructions:u` minus the setup script (the scripts are in #147):
+
+| Operation | Lua 5.5.1 | #149 | #150 | #150 `jit` |
+|---|---:|---:|---:|---:|
+| `a == b` with `__eq` (per comparison) | 727 | 1,272 | 955 | 955 |
+| `acc = acc + v` with `__add` (per addition) | 2,439 | 2,875 | 2,247 | 2,693 |
+
+- **Metamethods run as frames of the threaded interpreter** (`docs/vm.md`, "Direct-threaded
+  release interpreter"). Before, `OP_MMBIN` and the comparison of two tables left it: the slow loop
+  found the metamethod, `State::call` entered the interpreter afresh for it (#116's entry cost), and
+  the caller's instruction completed in `finish_op` before `run_fast_step` came back. Now the
+  handler pushes the metamethod as a frame, and its `OP_RETURN1` completes the caller's
+  instruction in `return_tm`, as `luaT_callTMres` and `luaV_finishOp` do in one `luaV_execute`.
+- **What remains of `__eq`**: `op_compare_tables` (about 230 instructions: both metatables, the
+  `__eq` lookup in the metatable's hash part, the frame push), `return_tm` (about 90) and the four
+  `GETFIELD`s of `a.x == b.x and a.y == b.y` (about 300, against about 100 in Lua 5.5.1, the
+  handler cost #156 is about).
+- **`__add` is below Lua 5.5.1** in the default build: `Vec.new`'s `return setmetatable(...)` is a
+  tail call of a built-in that runs in place (#149), which now returns like `OP_RETURN1` instead of
+  leaving through `FastExit::TailRustCall`.
+- **With `jit`, `__add` costs more than in the default build**: the hot-loop tier enters the loop
+  at every backedge and leaves it at the metamethod (`on_backedge_with_env`, `LoopKernel::heap_bytes`
+  and `execute_kernel_with_env`, about 360 instructions per iteration), the cost #158 is about.
+
+Fixed-seed instructions of every workload against #149 (#129's method), default build and `jit`:
+`methods` 0.832× and 0.832×, `sort` 1.009× and 1.009× (each Rust-to-Lua entry stores two more `FastCtx` fields),
+all others between 0.987× and 1.007×. Wall clock against Lua 5.5.1: `methods` 0.92× (was 1.15×), 0.93× with `jit` (was 1.16×).
+
+## #156: saved registers in hot handlers
+
+The handlers of the threaded interpreter get six arguments (`regs`, `code` as pointer and length,
+`pc`, `i`, `vm`), which occupy six of the nine caller-saved registers of x86-64. A handler that
+needs more than three temporaries at once, or calls a function that is not inlined, saves
+callee-saved registers on every execution. Saved registers per handler (prologue `push`es,
+including the stack alignment slot), on master before #156 and after:
+
+| Handler | Before | After | Per execution (instructions), before → after | Lua 5.5.1 |
+|---|---:|---:|---|---:|
+| `op_eqk` | 7 | 3 | 96 → 43 (`x == "abc"`) | 59 |
+| `op_len` | 7 | 3 | 113 → 62 (`#t`, `t = {1, 2, 3}`); 53 → 43 (`#s`) | 102; 52 |
+| `op_seti` | 7 | 5 | 58 → 53 (`t[2] = i`) | 25 |
+| `op_getfield` | 6 | 6 | 75 (`t.x`) | 56 |
+| `op_gettabup` | 6 | 6 | 100 (global read) | 67 |
+| `op_self` | 6 | 6 | 332 (`t:m()` with an empty method: `SELF`, `CALL`, `RETURN0`) | 194 |
+| `op_setfield` | 6 | 6 | 72 (`t.x = i`) | 56 |
+| `op_settabup` | 6 | 6 | 133 (global write) | 66 |
+| `op_settable` | 5 | 5 | 58 (`t[k] = i`, integer `k`) | 31 |
+| `op_call_other` | 6 | 6 | 296 (a call and return of another closure, #148) | 189 |
+
+Per execution is the loop with the operation minus the same loop without it, `instructions:u`
+over 10 million iterations; the `op_call_other` figure is #148's.
+
+`t[#t + 1] = i` (an append loop) runs 283 → 234 instructions per iteration (Lua 5.5.1: 243).
+
+- **What paid off: no call in the common case.** `op_eqk` called `Heap::raw_equal` for every
+  comparison; it now decides numbers, nil, booleans and identical string handles inline and calls
+  it in `op_eqk_rest` only for other pairs (two different strings, where a long string compares
+  its contents). `op_len` called `Table::len` for every table; `Table::len_at_hint` now returns the
+  border at the length hint, or one slot after it (an append since the last `#`), or a full array
+  part without a hash part, and leaves border searches, hash parts, `__len` and errors to
+  `op_len_rest`. String lengths are inline as well.
+- **Saved registers alone barely matter.** Each saved register costs a `push` and a `pop`: moving
+  `GETFIELD`'s chain walk out of line (only the key's main position inline) took `op_getfield` from
+  6 to 4 saved registers but saved 1 instruction per `t.x`; and keys outside their main position
+  (the 7-field bodies of `nbody`, the `__index` lookups of `methods`) repeated the lookup out of
+  line, `nbody` +4.4% and `methods` +3.8% instructions. Dropped.
+- **Re-reading `i` out of line** (`code[pc - 1]` instead of keeping the argument live) saved two
+  registers in `op_seti`, whose slow path is rare, and is kept there. In `op_getfield`,
+  `op_gettabup`, `op_setfield`, `op_settable`, `op_settabup` and `op_self` it saved none, and their
+  slow paths are frequent enough that the re-read cost shows (`op_gettabup_slow` +9 instructions
+  per call, `coroutines` +0.18%); dropped.
+- **Why `op_eqk` and `op_len` still save three**: `op_eqk` holds both 16-byte operands (four
+  registers) and the jump table over the operand's type tag at once; `op_len` the tag bytes, the
+  array size, the hint and the node array.
+- **Why the other handlers save three or more**: the integer-only bitwise and shift handlers
+  (`op_band`, `op_bor`, `op_bxor`, `op_shl`, `op_shr`, `op_idivk`: 3), `op_geti`, `op_gettable`,
+  `op_testset` and `op_forprep` (3) need the operands, the result and the next instruction at once;
+  the hash lookups and stores (`op_getfield`, `op_gettabup`, `op_self`, `op_setfield`,
+  `op_settabup`: 6, `op_settable`: 5) keep the table, the key, its hash, the node array and the
+  chain index; the frame handlers (`op_call_fast`, `op_call_other`, `op_tailcall`, `op_return`,
+  `op_compare_tables`, `op_mmbin`: 6–7) write a `Frame` and switch `FastState`, which #159 and
+  #161 change; `op_closure`, `op_newtable` and `op_setlist` (6–7) allocate or call the collector;
+  `op_mod_float` and `op_modk_float` (6) call `fmod`; the `*_slow`, `*_rest` and `*_mt` paths
+  (5–7) are rare by design.
+
+Fixed-seed instructions of every `bench/*.lua` and `bench/jit/*.lua` workload against master
+(#129's method), default build and `jit`: `gc` 0.980× and 0.985×, `strings` 0.997× and 0.997×,
+`nbody` 0.998× and 0.998×, all others between 0.9993× and 1.0001× (`jit/array_read` 1.0002× with
+`jit`, 700 instructions of a 3.3-million-instruction run).
+Wall clock (64-byte aligned builds, nine runs, master and #156 back to back, two rounds):
+`binarytrees`, `methods`, `callbacks`, `coroutines`, `loops` and `compile` within 0.978–1.013× of
+master in both builds; the README run (against an earlier master run) had shown `binarytrees`
+1.07× and, with `jit`, `methods` 1.04× and `callbacks` 1.04× with unchanged instructions.
+
+## #159: protected calls
+
+Per iteration, `instructions:u` minus a script with the same setup and no loop; rust-lua with a
+fixed seed, Lua 5.5.1 the median of 5 runs (its string hashes are randomized). `cl_pcall_noerr.lua`
+and `cl_pcall.lua` are #147's scripts (300,000 iterations); the others run 1,000,000 iterations of
+the loop shown, with `f`, `h` local closures:
+
+| Operation | Lua 5.5.1 | master `6322c9d` | #159 | #159 `jit` |
+|---|---:|---:|---:|---:|
+| `pcall(f, i)` | 633 | 906 | 606 | 612 |
+| the same, `error` every third call | 1,579 | 1,661 | 1,292 | 1,240 |
+| `xpcall(f, h, i)` | 677 | 998 | 642 | 647 |
+| `pcall(function(x) return x end, i)` (`cl_pcall_noerr`) | 1,103 | 1,520 | 1,039 | 1,041 |
+| the same, `error` every third call (`cl_pcall`) | 2,141 | 2,514 | 2,015 | 2,028 |
+| `local ok, v = pcall(function() return i end)` | 1,647 | 2,148 | 1,674 | 1,685 |
+
+- **Protected calls run as frames of the threaded interpreter** (`docs/vm.md`, "Direct-threaded
+  release interpreter"). Before, `pcall` left it like every Rust function (#149: `execute_from`,
+  `State::call` and two `exec_threaded` entries, about 500 instructions), and `State::pcall_k` ran
+  the function in a run of its own. Now `op_pcall` pushes the built-in's frame and the function's
+  (about 205 instructions, `luaD_precall` of the C function, `lua_pcallk` and `luaD_call` in
+  Lua 5.5.1), the function's `OP_RETURN1` completes the call in `return_pcall` (about 75 with the
+  switch back to the caller), and an error goes to the frame in `State::recover_in_run`.
+- **A caught error no longer resizes the stack twice.** Each error shrank the stack to twice the
+  slots in use (`luaD_shrinkstack`; #144 kept the 264-slot window), below the window of the next
+  call's frame, which `State::grow_fast_window` grew back: a `realloc` down and up per error. After
+  an error the shrink now keeps 256 slots above the ones in use
+  (`Thread::shrink_stack_after_error`), which took the second row from 1,578 to 1,225 instructions
+  per iteration (about 1,060 per error; the prototype path below added 66 back). The general call
+  had the same cycle: `closures.lua`'s `pcall` loop catches 100,000 errors. The collector's shrink
+  keeps the smaller minimum: with the larger one, `binarytrees` left the threaded interpreter 24%
+  more often (4.03M runs against 3.25M) and ran 1.3% more instructions.
+- **What the entry from Rust pays for it.** Every `FastCtx` carries the thread's `errfunc` and
+  `nny` now (three instructions per Rust-to-Lua call), and every error of a run passes
+  `State::execute_protected` (a yield returns at once). Keeping the run's `FRESH` frame live across
+  the call spilled a register, about 8 more instructions per call: the rare exit path
+  (`State::execute_exit`) finds it on the frame stack instead. Testing `in_hook` for every
+  `FastCtx` cost `sort` 1.2%, and is not needed: a hook call starts with it clear and clears it
+  again, also on an error, so recovery leaves it as it was at the push.
+- **A new closure on every call** (the last three rows) misses `closure_cache`, so `op_pcall` takes
+  the prototype from the prototype cache (`pcall_callee_by_proto`, about 38 instructions). After a
+  collector step, which empties both caches, the first call takes the general call and caches the
+  prototype again, and every 64th miss takes it too, which caches a closure that is called again.
+- **What remains of `pcall(function() return i end)`** is as on master: creating the closure and its
+  upvalue, which leaves the threaded interpreter for the slow loop on every iteration (`op_misc`,
+  `fast_closure`, about 330 instructions with `execute_from` and the re-entry), and closing the
+  upvalue (about 100).
+
+Fixed-seed instructions of every workload against master `6322c9d` (#129's method, median of seeds
+1–3), default build and `jit`: `callbacks` 0.959× and 0.959× (its `pcall` bodies), `closures`
+0.974× and 0.975×, `sort` 1.011× and 1.011× (the entry from Rust), `coroutines` 1.009× and 1.015×
+(the entry from Rust and `State::execute_protected` around every resume's run), `gc` 0.991× and
+1.009×, all others between 0.9997× and 1.008×.
+
+## #161: coroutine switches
+
+Per operation, `instructions:u` minus a script with the same setup and no loop; rust-lua with a
+fixed seed, Lua 5.5.1 the median of 5 runs. The first two rows are #161's scripts (1,000,000
+iterations, `co` a `coroutine.wrap` that yields 1, and a coroutine that yields `a + 1, b` back to
+`coroutine.resume(co, i, 2)`), the others #147's:
+
+| Operation | Lua 5.5.1 | master `853f279` | #161 | #161 `jit` |
+|---|---:|---:|---:|---:|
+| `co()`, a `wrap` round trip | 821 | 1,453 | 1,374 | 1,387 |
+| `coroutine.resume(co, i, 2)`, two values each way | 1,109 | 1,690 | 1,611 | 1,623 |
+| resume/yield round trip (`co_pingpong`) | 1,113 | 1,726 | 1,649 | 1,661 |
+| generator value (`co_generator`, a `wrap` in a generic `for`) | 892 | 1,573 | 1,493 | 1,521 |
+| short-lived `coroutine.wrap(f)(i)` (`co_short`) | 2,683 | 3,729 | 3,741 | 3,751 |
+
+- **A yield no longer calls `coroutine.yield`.** `op_yield` (68 instructions) pushes the call's
+  frame and records the count of values, where the exit used to go through `precall_rust_fast`
+  (the function's lookup and indirect call), `yield_` and `yield_k`: 36 fewer per yield. A first
+  version checked the stack room against `FastCtx::fast_stack_limit`, which keeps room for another
+  256-slot window. A suspended coroutine's stack has 264 slots, so every yield of two or more values
+  failed the check and paid for `op_yield` before taking the general call (the second row was 40
+  instructions dearer than master); the frame needs only `LUA_MINSTACK` and the extra slots.
+- **A resume starts from the frame parked at the yield.** It skips `load_frame` (the closure, its
+  prototype and the prototype cache) and, in `try_prep_fast_yield_resume`, the closure lookup and
+  instruction read that prove the yield was an `OP_CALL`: 43 fewer per resume. Checking that the
+  parked frame still holds (frame 1 runs its closure, no upvalue was joined) costs 6 of them;
+  filtering the `Option<Frame>` with closures cost 20, because it copied the 72-byte frame twice.
+- **Short-lived coroutines pay 12 more** (`co_short`): none of them yields, but `State::resume`
+  inlines the larger resume path, and its start path (`self.call`, the result match) and
+  `execute_from` compile to a few more instructions. That is 0.3% of such a coroutine; `gc`, which
+  makes many of them, runs 1.005× the instructions with `jit`.
+- **What keeps the switch above Lua 5.5.1.** Self costs of a `wrap` round trip (1,374): `State::resume`
+  328 (two thread swaps with the argument and result moves, two paired arena lookups with generation
+  checks, the resumers list, `run_resume`), `execute_from` 189 on the main thread (the exit for the
+  Rust call and `precall_rust_fast`) and 165 on the coroutine (its start, the safe point and the
+  yield), `exec_threaded` 188 (two entries with `FastCtx` and `FastState` at 17 stores each, two
+  exits), `op_call` 77, `aux_wrap` 72 (its upvalue through the frame and the stack), `op_yield` 68,
+  the four field lookups of `coroutine.yield` 190 (`op_gettabup`, `op_getfield`; #156), and the
+  rest of the loop 92. Lua 5.5.1 also runs the coroutine in a `luaV_execute` of its own (`resume`,
+  `unroll`), but its exits and entries are cheap: calling a C function (`luaD_precall`) and starting
+  `luaV_execute` load a few fields, and `setjmp`/`longjmp` carry the yield. Reaching it needs the
+  threaded interpreter to switch threads inside one run (#161's goal). The run borrows the running thread's stack, frames, top, open upvalues and counters
+  one by one (`FastCtx`, `FastState`), so a switch would have to exchange all of them in place, with
+  frames that mark the resume for errors and yields (like #159's `PCALLED`) and the general path for
+  hooks, continuations and nested runs; every field `FastCtx` gains costs each Rust-to-Lua call
+  (#159's two cost `sort` 1.1%).
+
+Wall clock in the README benchmarks (64-byte aligned, five timed runs, back to back with v2.0.3):
+`bench/coroutines.lua` 0.659 s in the default build and 0.664 s with `jit` (#159's run: 0.723 s and
+0.688 s; Lua 5.5.1 0.554 s), 1.19× and 1.20× of Lua 5.5.1 (was 1.32× and 1.26×);
+`coroutine_loops` unchanged at 0.645 s and 0.527 s.
+
+Fixed-seed instructions of every workload against master `853f279` (#129's method, median of seeds
+1–3), default build and `jit`: `coroutines` 0.960× and 0.959×, `gc` 0.989× and 1.005×, all others
+between 0.9994× and 1.0033×.
+
+## #151: cheaper coroutine creation
+
+Two further reductions on short-lived coroutine creation (300,000 iterations, `perf stat -e instructions:u`
+minus an empty script, median of 3 runs on release CLI builds):
+
+| Operation | master `7393e24` | Part 1 (in-place create/wrap) | Part 1 + Part 2 (fixed strings) |
+|---|---:|---:|---:|
+| `coroutine.wrap(f)(i)` (per iter) | 3,777 | 3,599 (−178) | 3,276 (−501, −13.3%) |
+| `coroutine.create(f)` + `resume` (per iter) | 3,584 | 3,441 (−143) | 3,163 (−421, −11.7%) |
+
+- **Part 1 — in-place `coroutine.create` and `coroutine.wrap`.** Both are registered as `FastFn`
+  variants (`CoCreate`, `CoWrap`) and run in place from `op_call_fast` (and `op_tailcall` /
+  `exec_fast`) when `f` is a Lua or Rust function, `no_gc_stress`, `heap.debt() > bytes` and
+  `heap.has_headroom(bytes)`, avoiding the `FastExit::RustCall` exit and re-entry on every
+  allocation that does not trigger a collection or memory-limit check.
+- **Part 2 — fixed strings (`luaC_fix`).** Strings the state holds for its whole life (`__mode`,
+  `__gc`, metamethod names, type names and the memory-error message) are marked `Color::Fixed`
+  (`Heap::fix_string`, `Age::Old`, off the young list), skipped by marking and never swept, and
+  removed from `State::with_roots` and `Heap::mark_roots`. Measured with `valgrind --tool=callgrind`
+  on 50,000 iterations of `coroutine.wrap(f)(i)` (8,335 `Heap::step` calls):
+  - `Heap::mark_roots` self: 1,421 → 329 instructions/step (−76.8%; inclusive 2,534 → 794).
+  - `State::with_roots` self: 1,471 → 1,318 instructions/step (−10.4%; inclusive 7,675 → 5,765,
+    −24.9%).
+
+Benchmark totals (`perf stat -e instructions:u`, release CLI): `bench/gc.lua` 5,607M → 5,383M
+(−4.0%), `bench/binarytrees.lua` 10,596M → 10,596M, `bench/closures.lua` 5,486M → 5,391M (−1.7%),
+`bench/coroutines.lua` 8,216M → 8,155M (−0.7%, median of 5 runs).
+
+Fixed-seed instructions (#129's method, median of seeds 1–3) against master `7393e24`, default
+build and `jit`: `wrap(f)(i)` 3,763 → 3,276 and 3,771 → 3,280 per operation, `create` + `resume`
+3,612 → 3,148 and 3,597 → 3,171; `gc` 0.980× / 0.993×, `coroutines` 0.985× / 0.986×, `closures`
+0.995× / 0.995×; the highest workload is `nbody` at 1.0024×. `binarytrees` runs 1.0007× / 1.0013×:
+`State::op_setlist`, the general `SETLIST` path that every `{left, right}` constructor takes, costs
+exactly 2 instructions more per call with unchanged callees (codegen of a function this change does
+not touch), which outweighs the collector's savings there.
+
+What remains of `wrap(f)(i)`'s gap to Lua 5.5.1 (3,280 against 2,685 per operation, callgrind,
+inclusive): the collector is now cheaper than Lua 5.5.1's (959 against `luaC_step`'s 1,026); the call
+of the `wrap` function, with its resume, thread switch and return, costs 858 against `luaB_auxwrap`'s
+556 (+302, #162); everything else (the main loop, creating the closure and the thread, the
+`coroutine.wrap` field lookup, which the hash-lookup handlers left over from #156 make dearer) costs
+1,463 against 1,103 (+360).
+
+## #162: flat coroutine switches inside `execute_from`
+
+Simple coroutine resumes, `coroutine.wrap` calls (including generic `for` `OP_TFORCALL`), yields,
+and returns now switch threads inside the same `State::execute_from` loop without starting a nested
+`execute_protected` / `execute_from` run or adding fields to `FastCtx` / `FastState`
+(`docs/vm.md`, "Flat coroutine switches").
+
+Per operation, `LC_ALL=C perf stat -x, -e instructions:u` minus an empty loop script (median of 3
+runs on the release CLI, compared back to back against `master` `4c116da`):
+
+| Operation | Lua 5.5.1 | `master` (default) | #162 (default) | Change | `master` (`jit`) | #162 (`jit`) | Change |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `co()`, `wrap` yielding `1` (1M) | 792 | 1,307 | 1,051 | −19.6% | 1,334 | 1,068 | −19.9% |
+| `s = s + g(i)`, `wrap` yielding `a + 1` (1M) | 907 | 1,437 | 1,156 | −19.6% | 1,449 | 1,177 | −18.8% |
+| `coroutine.resume(co, i, 2)`, two values each way (1M) | 1,298 | 1,925 | 1,442 | −25.1% | 1,877 | 1,457 | −22.4% |
+| resume/yield ping-pong (`bench/coroutines.lua` part 1, 3M) | 1,092 | 1,579 | 1,308 | −17.2% | 1,606 | 1,325 | −17.5% |
+| generator value (`bench/coroutines.lua` part 2, 1.5M) | 862 | 1,425 | 1,091 | −23.4% | 1,469 | 1,143 | −22.2% |
+
+Benchmark totals (`perf stat -e instructions:u`, release CLI):
+
+| Workload | `master` (default) | #162 (default) | Ratio | `master` (`jit`) | #162 (`jit`) | Ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| `bench/coroutines.lua` | 8,222 M | 6,763 M | 0.8225× | 8,178 M | 6,930 M | 0.8474× |
+| `bench/sort.lua` | 10,052 M | 10,052 M | 0.9999× | 10,133 M | 10,131 M | 0.9998× |
+| `bench/callbacks.lua` | 5,820 M | 5,820 M | 1.0000× | 5,889 M | 5,899 M | 1.0018× |
+| `bench/fib.lua` | 9,198 M | 9,198 M | 1.0000× | 9,198 M | 9,198 M | 1.0000× |
+
+All other `bench/*.lua` workloads stay between 0.958× and 1.005× in the default build (`gc`
+0.9997×/1.0003× over 5 runs).
+
+Fixed-seed instructions (#129's method, median of seeds 1–3) against master `4c116da`, default build
+and `jit`: `wrap` round trip 1,378 → 1,107 and 1,392 → 1,126 per operation (target ≤ 1,050, missed);
+two values each way 1,616 → 1,251 (−22.6%) and 1,629 → 1,282; ping-pong 1,651 → 1,365 (−17.3%,
+target −20%, missed) and 1,664 → 1,398; generator 1,497 → 1,163 (−22.3%) and 1,527 → 1,201.
+`coroutines` 0.828× / 0.840×, `sort` 1.0001× / 1.0000×, `callbacks` 1.0005× / 1.0020×. The highest
+workload is `jit/for_ipairs` at 1.0147× in the default build (`for_pairs`, `for_next` 1.0124×): an
+`OP_TFORCALL` of a Rust iterator now reads the function to recognise a `wrap` function before
+calling it, a few instructions on every step of a generic `for` over `next`, `pairs` or `ipairs`.
+
+- **What was removed.** On a `wrap` round trip (`s = s + g(i)`), `State::resume` (370), `aux_wrap`
+  (72), and the second `execute_from` entry (168) disappear; `State::execute_from` now carries the
+  entire flat switch in 522 instructions (down from 820 across those four functions, −298). Parking
+  the resumer's `Frame` in `ThreadInner::parked` keeps `FlatResume` at 16 bytes, omitting the
+  resumer's `CallInfo::rust` on the hot path (materialized lazily by `State::materialize_flat_frame`
+  for `debug` inspection and cold error/hook paths) removes frame pushes/pops, and
+  `run_threaded_direct` skips `pending.take()` and redundant `run_fast_step` checks on each flat
+  switch.
+- **What remains of the gap to Lua 5.5.1** (callgrind of `s = s + g(i)`, 50,000 iterations, default
+  build, per iteration):
+
+| Part | Instructions |
+|---|---:|
+| `State::execute_from`: two `run_threaded_direct` `FastCtx` setups (~90), `aux_wrap` lookup, two `get2_mut` thread swaps, `Frame` parking/restoring, `resumers`/`flat_resumes` push/pop, arg/result moves | 522 |
+| `exec_threaded`: two entries (`proto_cache` lookup, `FastState` setup, 256-slot window split) and two exits | 188 |
+| `coroutine.yield` lookup (`op_gettabup` 85, `op_getfield` 75; #156) | 160 |
+| `op_call` (78) + `op_yield` (66) | 144 |
+| loop & arithmetic (`op_add` 34, `op_move` 45, `op_addi` 29, `op_jmp` 19, `op_forloop` 42) | 169 |
+
+Crossing the boundary between `exec_threaded` and `execute_from` twice per round trip (`FastCtx`
+setup + `exec_threaded` entry/exit ≈ 278 instructions) plus the two arena `get2_mut` thread swaps
+and 64-byte `Frame` copies make up the bulk of the remaining difference against Lua 5.5.1. Eliminating
+the `exec_threaded` exit would require `FastCtx`/`FastState` to own or switch the running thread
+directly, which would add fields to every Rust-to-Lua call.
+
+## Per-operation costs against Lua 5.5.1
+
+Where the gap of #147's five workloads stood at its close (2026-12-16, master `bfb4cf3`), per
+operation in `instructions:u` (fixed hash seed for rust-lua), next to the numbers #147 started from.
+Rows marked "re-measured" are from this date; the others are the final measurement of the child
+issue named, whose section above has the details.
+
+| Part | Lua 5.5.1 | rust-lua at #147's start | rust-lua now | Issue |
+|---|---:|---:|---:|---|
+| call to another Lua function `s = s + f(i)` (re-measured) | 189 | 369 | 292 | #148, #160 |
+| method call `v:len2()` → `self:dot(self)` (re-measured) | 958 | 1,602 | 1,316 | #148, #156 |
+| `o:value()` through a 3-level `__index` chain (re-measured) | 469 | 902 | 673 | #148 |
+| `a == b` with `__eq`, two field compares (re-measured) | 658 | 1,373 | 885 | #150, #156 |
+| `acc + v` with `__add` | 2,439 | 2,937 | 2,247 | #150 |
+| comparator call in `table.sort` | 382 | 662 | 491 | #116 |
+| append `t[#t + 1] = v` | 243 | 324 | 234 | #152, #156 |
+| Rust function `type(i)` | 258 | 636 | 221 | #149 |
+| `setmetatable({}, mt)` | 333 | 570 | 316 | #149 |
+| `pcall(function(x) return x end, i)` | 633 | 1,445 | 606 | #159 |
+| resume/yield round trip (`bench/coroutines.lua` part 1) | 1,113 | 1,632 | 1,365 | #118, #161, #162 |
+| generator value (`bench/coroutines.lua` part 2) | 910 | 1,573 | 1,163 | #161, #162 |
+| short-lived `coroutine.wrap(f)(i)` | 2,683 | 3,913 | 3,276 | #151 |
+
+Wall clock in the README benchmarks (64-byte aligned builds, #146), Lua 5.5.1 = 1.00×, default / `jit`:
+
+| Workload | At #147's start | Now |
+|---|---:|---:|
+| `methods` | 1.15× / 1.18× | 0.91× / 0.94× |
+| `coroutines` | 1.23× / 1.24× | 1.07× / 1.06× |
+| `closures` | 1.36× / 1.38× | 1.14× / 1.14× |
+| `sort` | 1.40× / 1.42× | 1.19× / 1.17× |
+| `fib` | 1.23× / 1.33× | 1.25× / 1.26× |
+
+Only `methods` reached #147's target of 1.00×; the owner accepted each child's documented blocker.
+What the rest has in common is the cost of a call between different functions: the safe-Rust
+256-register window switches twice per call where `lvm.c` moves `base` (#148, about 50 instructions
+per call), the threaded run's frame set-up for calls from Rust (#116, about 45 stores), the hash
+lookups of `GETFIELD`/`GETTABUP` that save 5-6 registers (#156), and for coroutines the switch
+itself (#162). `fib` is all calls and returns; `sort` is all comparator calls from Rust.
+
 ## Hypotheses from #72
 
 | Hypothesis | Verdict | Evidence |

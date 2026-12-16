@@ -23,6 +23,9 @@
 //! and reports it next to the unlimited run, as `limit / no limit`. Every
 //! other run gets the variable removed from its environment.
 //!
+//! `--features <list>` builds rust-lua with those Cargo features of
+//! `rust-lua-cli` (for example `jit`) and records them in both reports.
+//!
 //! `--perf` and `--callgrind` profile the workloads instead of timing them;
 //! see [`profile`]. With `--memory-limit` they profile the limited state.
 
@@ -68,6 +71,12 @@ Options:
   --reference <PATH>    Reference interpreter (default: `lua5.5` from PATH,
                         else the pinned Lua 5.5.1 source release, built)
   --build-reference     Always build the pinned Lua 5.5.1 source release
+  --features <LIST>     Build rust-lua with these Cargo features of
+                        rust-lua-cli (e.g. `jit`), recorded in the reports
+  --align <BYTES>       Align every rust-lua function to BYTES (a power of
+                        two; default: 64), so code placement does not move
+                        timings; built in target/align-<BYTES>/
+  --no-align            Build rust-lua without function alignment
   --memory-limit <B>    Also time rust-lua with a heap limit of B bytes
                         (RUST_LUA_MEMORY_LIMIT) and report limit / no limit;
                         with --perf or --callgrind, profile the limited state
@@ -104,6 +113,10 @@ struct Options {
     reference: Option<PathBuf>,
     build_reference: bool,
     memory_limit: Option<u64>,
+    features: Option<String>,
+    /// Function alignment of the rust-lua build in bytes (`--align`), or
+    /// `None` (`--no-align`).
+    align: Option<u32>,
     json: Option<PathBuf>,
     markdown: Option<PathBuf>,
     mode: Mode,
@@ -117,6 +130,8 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
         reference: None,
         build_reference: false,
         memory_limit: None,
+        features: None,
+        align: Some(lua_tests::BENCH_FUNCTION_ALIGN),
         json: None,
         markdown: None,
         mode: Mode::Time,
@@ -154,6 +169,12 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
             "--memory-limit" => {
                 opts.memory_limit = Some(count("--memory-limit", args.next())?);
             }
+            "--features" => {
+                let features = args.next().ok_or("--features needs a list")?;
+                opts.features = Some(features);
+            }
+            "--align" => opts.align = Some(parse_align(args.next())?),
+            "--no-align" => opts.align = None,
             "--perf" => set_mode(&mut opts, Mode::Perf, "--perf")?,
             "--callgrind" => set_mode(&mut opts, Mode::Callgrind, "--callgrind")?,
             "--json" => opts.json = Some(args.next().ok_or("--json needs a path")?.into()),
@@ -176,6 +197,28 @@ fn parse_args(args: Vec<String>) -> Result<Option<Options>> {
         return Err("--build-reference cannot be combined with --reference".into());
     }
     Ok(Some(opts))
+}
+
+/// Parses the value of `--align`: a function alignment in bytes, a power
+/// of two from 2 to 4096.
+pub(crate) fn parse_align(value: Option<String>) -> Result<u32> {
+    let value = value.ok_or("--align needs a number of bytes")?;
+    match value.parse::<u32>() {
+        Ok(bytes) if bytes.is_power_of_two() && (2..=4096).contains(&bytes) => Ok(bytes),
+        _ => Err(format!(
+            "invalid --align value `{value}` (a power of two from 2 to 4096)"
+        )),
+    }
+}
+
+/// The function alignment as the reports record it: the bytes, or `"none"`.
+pub(crate) fn alignment_json(align: Option<u32>) -> serde_json::Value {
+    align.map_or_else(|| json!("none"), |bytes| json!(bytes))
+}
+
+/// The function alignment for the Markdown reports.
+pub(crate) fn alignment_text(align: Option<u32>) -> String {
+    align.map_or_else(|| "none".to_owned(), |bytes| format!("{bytes} bytes"))
 }
 
 /// One workload's measurements for one interpreter.
@@ -220,7 +263,8 @@ pub fn run(args: Vec<String>) -> Result<bool> {
     } else {
         profile::CARGO_PROFILE
     };
-    let rust_lua = lua_tests::build_cli(&root, cargo_profile, None)?;
+    let rust_lua =
+        lua_tests::build_cli_aligned(&root, cargo_profile, opts.features.as_deref(), opts.align)?;
     let reference = reference(&opts, &root, &work_dir)?;
     let compile_args = if workloads.iter().any(|w| w == COMPILE) {
         suite_files(&root, &work_dir)?
@@ -330,7 +374,7 @@ fn outcome_error(
 }
 
 /// The workloads in `dir`: the names of its `*.lua` files, sorted.
-fn list_workloads(dir: &Path) -> Result<Vec<String>> {
+pub(crate) fn list_workloads(dir: &Path) -> Result<Vec<String>> {
     let entries = fs::read_dir(dir).map_err(|e| format!("cannot read {}: {e}", dir.display()))?;
     let mut names = Vec::new();
     for entry in entries {
@@ -349,7 +393,7 @@ fn list_workloads(dir: &Path) -> Result<Vec<String>> {
 }
 
 /// The `requested` workloads (all if none), checked against `available`.
-fn select(available: &[String], requested: &[String]) -> Result<Vec<String>> {
+pub(crate) fn select(available: &[String], requested: &[String]) -> Result<Vec<String>> {
     if requested.is_empty() {
         return Ok(available.to_vec());
     }
@@ -365,7 +409,7 @@ fn select(available: &[String], requested: &[String]) -> Result<Vec<String>> {
 }
 
 /// A workload's description: its first line without the leading `-- `.
-fn description(script: &Path) -> String {
+pub(crate) fn description(script: &Path) -> String {
     fs::read_to_string(script)
         .ok()
         .and_then(|text| {
@@ -454,7 +498,7 @@ fn suite_files(root: &Path, work_dir: &Path) -> Result<Vec<PathBuf>> {
 
 /// The first line of `<lua> -v` without the copyright notice, or an empty
 /// string if it cannot run.
-fn version(lua: &Path) -> String {
+pub(crate) fn version(lua: &Path) -> String {
     Command::new(lua)
         .arg("-v")
         .stdin(Stdio::null())
@@ -465,9 +509,40 @@ fn version(lua: &Path) -> String {
             String::from_utf8_lossy(&out.stdout)
                 .lines()
                 .next()
-                .map(|line| line.split("  Copyright").next().unwrap_or(line).to_owned())
+                .map(|line| {
+                    let line = line.split("  Copyright").next().unwrap_or(line);
+                    line.split(" -- Copyright")
+                        .next()
+                        .unwrap_or(line)
+                        .to_owned()
+                })
         })
         .unwrap_or_default()
+}
+
+/// Runs `lua` once in a fresh process with `args` in `dir`, clearing Lua
+/// environment variables and optionally setting [`MEMORY_LIMIT_VAR`].
+pub(crate) fn run_once(
+    lua: &Path,
+    args: &[&std::ffi::OsStr],
+    dir: &Path,
+    limit: Option<u64>,
+) -> Result<(Duration, std::process::Output)> {
+    let mut cmd = Command::new(lua);
+    cmd.args(args).current_dir(dir).stdin(Stdio::null());
+    for var in LUA_ENV_VARS {
+        cmd.env_remove(var);
+    }
+    match limit {
+        Some(limit) => cmd.env(MEMORY_LIMIT_VAR, limit.to_string()),
+        None => cmd.env_remove(MEMORY_LIMIT_VAR),
+    };
+    let start = Instant::now();
+    let output = cmd
+        .output()
+        .map_err(|e| format!("cannot run {}: {e}", lua.display()))?;
+    let elapsed = start.elapsed();
+    Ok((elapsed, output))
 }
 
 /// Runs `script` with `lua` `opts.warmup + opts.runs` times and times the
@@ -482,26 +557,14 @@ fn measure(
     limit: Option<u64>,
 ) -> Samples {
     let mut samples = Samples::default();
+    let mut full_args: Vec<&std::ffi::OsStr> = Vec::with_capacity(1 + args.len());
+    full_args.push(script.as_os_str());
+    full_args.extend(args.iter().map(|p| p.as_os_str()));
     for i in 0..opts.warmup + opts.runs {
-        let mut cmd = Command::new(lua);
-        cmd.arg(script)
-            .args(args)
-            .current_dir(dir)
-            .stdin(Stdio::null());
-        for var in LUA_ENV_VARS {
-            cmd.env_remove(var);
-        }
-        match limit {
-            Some(limit) => cmd.env(MEMORY_LIMIT_VAR, limit.to_string()),
-            None => cmd.env_remove(MEMORY_LIMIT_VAR),
-        };
-        let start = Instant::now();
-        let output = cmd.output();
-        let elapsed = start.elapsed();
-        let output = match output {
-            Ok(output) => output,
+        let (elapsed, output) = match run_once(lua, &full_args, dir, limit) {
+            Ok(res) => res,
             Err(e) => {
-                samples.error = Some(format!("cannot run {}: {e}", lua.display()));
+                samples.error = Some(e);
                 return samples;
             }
         };
@@ -526,7 +589,7 @@ fn measure(
 
 /// The median of `times` (the mean of the middle two for an even count), or
 /// zero for none.
-fn median(times: &[Duration]) -> Duration {
+pub(crate) fn median(times: &[Duration]) -> Duration {
     let mut sorted = times.to_vec();
     sorted.sort();
     match sorted.len() {
@@ -583,10 +646,16 @@ fn markdown_report(
 ) -> String {
     let mut md = String::from("## rust-lua vs. reference Lua\n\n");
     md += &format!(
-        "Reference: {reference_version}. rust-lua: {rust_lua_version} (release build). \
-         Median wall-clock time of {} runs after {} warm-up runs; ratio = rust-lua / \
-         reference (lower is better).\n\n",
-        opts.runs, opts.warmup
+        "Reference: {reference_version}. rust-lua: {rust_lua_version} (release build{}, \
+         function alignment {}). Median wall-clock time of {} runs after {} warm-up runs; \
+         ratio = rust-lua / reference (lower is better).\n\n",
+        opts.features
+            .as_deref()
+            .map(|f| format!(", features `{f}`"))
+            .unwrap_or_default(),
+        alignment_text(opts.align),
+        opts.runs,
+        opts.warmup
     );
     let limited = opts.memory_limit.is_some();
     if let Some(limit) = opts.memory_limit {
@@ -646,26 +715,31 @@ fn markdown_report(
     md
 }
 
+/// Formats a list of timing samples and optional error as JSON.
+pub(crate) fn samples_json(times: &[Duration], error: Option<&str>) -> serde_json::Value {
+    let samples_s: Vec<f64> = times.iter().map(Duration::as_secs_f64).collect();
+    json!({
+        "median_s": median(times).as_secs_f64(),
+        "min_s": times.iter().min().copied().unwrap_or_default().as_secs_f64(),
+        "samples_s": samples_s,
+        "error": error,
+    })
+}
+
 fn json_report(
     outcomes: &[Outcome],
     reference_version: &str,
     rust_lua_version: &str,
     opts: &Options,
 ) -> serde_json::Value {
-    let secs = |times: &[Duration]| times.iter().map(Duration::as_secs_f64).collect::<Vec<_>>();
-    let side = |s: &Samples| {
-        json!({
-            "median_s": median(&s.times).as_secs_f64(),
-            "min_s": s.times.iter().min().copied().unwrap_or_default().as_secs_f64(),
-            "samples_s": secs(&s.times),
-            "error": s.error,
-        })
-    };
+    let side = |s: &Samples| samples_json(&s.times, s.error.as_deref());
     let ratios: Vec<f64> = outcomes.iter().filter_map(ratio).collect();
     let limit_ratios: Vec<f64> = outcomes.iter().filter_map(limit_ratio).collect();
     json!({
         "reference": reference_version,
         "rust_lua": rust_lua_version,
+        "features": opts.features,
+        "function_alignment": alignment_json(opts.align),
         "rustc": rustc_version(),
         "runs": opts.runs,
         "warmup": opts.warmup,
@@ -685,7 +759,7 @@ fn json_report(
     })
 }
 
-fn rustc_version() -> String {
+pub(crate) fn rustc_version() -> String {
     let rustc = std::env::var_os("RUSTC").unwrap_or_else(|| "rustc".into());
     Command::new(rustc)
         .arg("-V")
@@ -695,7 +769,7 @@ fn rustc_version() -> String {
         .unwrap_or_default()
 }
 
-fn write(path: &Path, bytes: &[u8]) -> Result<()> {
+pub(crate) fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     if let Some(dir) = path.parent() {
         fs::create_dir_all(dir).map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
     }
@@ -753,6 +827,29 @@ mod tests {
             .unwrap();
         assert_eq!(cg.mode, Mode::Callgrind);
         assert!(parse_args(strings(&["--perf", "--callgrind"])).is_err());
+        assert_eq!(opts.features, None);
+        let jit = parse_args(strings(&["--features", "jit"]))
+            .unwrap()
+            .unwrap();
+        assert_eq!(jit.features.as_deref(), Some("jit"));
+        assert!(parse_args(strings(&["--features"])).is_err());
+    }
+
+    #[test]
+    fn alignment_options_and_report_field() {
+        let opts = |v: &[&str]| parse_args(strings(v)).map(|o| o.unwrap().align);
+        assert_eq!(opts(&[]), Ok(Some(lua_tests::BENCH_FUNCTION_ALIGN)));
+        assert_eq!(opts(&["--align", "32"]), Ok(Some(32)));
+        assert_eq!(opts(&["--no-align"]), Ok(None));
+        assert_eq!(opts(&["--align", "32", "--no-align"]), Ok(None));
+        for bad in ["48", "0", "1", "8192", "x"] {
+            assert!(opts(&["--align", bad]).is_err(), "{bad}");
+        }
+        assert!(opts(&["--align"]).is_err());
+        assert_eq!(alignment_json(Some(64)), json!(64));
+        assert_eq!(alignment_json(None), json!("none"));
+        assert_eq!(alignment_text(Some(64)), "64 bytes");
+        assert_eq!(alignment_text(None), "none");
     }
 
     #[test]
@@ -775,6 +872,9 @@ mod tests {
         let dir = workspace_root().join(BENCH_DIR);
         let names = list_workloads(&dir).unwrap();
         assert!(names.contains(&COMPILE.to_owned()));
+        // Loops inside a coroutine, the shape of embedders that run every
+        // script in one (#118).
+        assert!(names.contains(&"coroutine_loops".to_owned()));
         for name in &names {
             let script = dir.join(format!("{name}.lua"));
             assert!(

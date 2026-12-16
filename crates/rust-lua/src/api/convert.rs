@@ -9,7 +9,7 @@ use alloc::vec::Vec;
 use crate::number::{F2I, Number, float_to_int, push_number};
 
 use super::error::Error;
-use super::{AnyUserData, Function, Table, Value};
+use super::{AnyUserData, Function, Table, Thread, Value};
 
 /// A Rust type that converts into a Lua value.
 ///
@@ -376,6 +376,30 @@ impl FromLua for AnyUserData {
             Value::Userdata(userdata) => Ok(userdata),
             value => Err(Error::conversion(alloc::format!(
                 "expected a userdata, got {}",
+                value.type_name()
+            ))),
+        }
+    }
+}
+
+impl IntoLua for Thread {
+    fn into_lua(self) -> Result<Value, Error> {
+        Ok(Value::Thread(self))
+    }
+}
+
+impl IntoLua for &Thread {
+    fn into_lua(self) -> Result<Value, Error> {
+        Ok(Value::Thread(self.clone()))
+    }
+}
+
+impl FromLua for Thread {
+    fn from_lua(value: Value) -> Result<Self, Error> {
+        match value {
+            Value::Thread(thread) => Ok(thread),
+            value => Err(Error::conversion(alloc::format!(
+                "expected a thread, got {}",
                 value.type_name()
             ))),
         }

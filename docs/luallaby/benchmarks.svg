@@ -1,0 +1,125 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 789" width="860" height="789" role="img" aria-label="rust-lua 2.1.0 vs. luallaby 0.1.0 benchmark comparison">
+  <rect x="0.5" y="0.5" width="859" height="788" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+  <style>
+    .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .legend { font: 500 11.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .axis { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .head { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .footer { font: 400 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #64748b; }
+    .label { font: 500 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f172a; }
+    .label-geo { font: 700 13px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
+    .ratio { font: 700 12.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f172a; }
+    .ratio-geo { font: 700 13.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #0f172a; }
+    .unfinished { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
+    .val { font: 500 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; }
+  </style>
+  <text x="24" y="38" class="title">rust-lua 2.1.0 vs. luallaby 0.1.0</text>
+  <text x="24" y="59" class="subtitle">Wall-clock time relative to reference Lua 5.5.1, median of 5 runs, log scale: further left is faster.</text>
+  <text x="24" y="77" class="subtitle">Over the workloads both finish, rust-lua runs 17× faster than luallaby 0.1.0 (geometric mean).</text>
+  <circle cx="29" cy="102" r="5" fill="#257de0"/>
+  <text x="40" y="106" class="legend">rust-lua 2.1.0</text>
+  <circle cx="161" cy="102" r="5" fill="#f47230"/>
+  <text x="172" y="106" class="legend">luallaby 0.1.0</text>
+  <line x1="287" y1="96" x2="287" y2="108" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="296" y="106" class="legend">Lua 5.5.1 (1×)</text>
+  <text x="836" y="138" text-anchor="end" class="head">luallaby ÷ rust-lua</text>
+  <line x1="150.0" y1="146" x2="150.0" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="150.0" y="638" text-anchor="middle" class="axis">0.5×</text>
+  <line x1="241.7" y1="146" x2="241.7" y2="622" stroke="#94a3b8" stroke-width="1.5"/>
+  <text x="241.7" y="638" text-anchor="middle" class="axis">1×</text>
+  <line x1="333.3" y1="146" x2="333.3" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="333.3" y="638" text-anchor="middle" class="axis">2×</text>
+  <line x1="425.0" y1="146" x2="425.0" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="425.0" y="638" text-anchor="middle" class="axis">4×</text>
+  <line x1="516.7" y1="146" x2="516.7" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="516.7" y="638" text-anchor="middle" class="axis">8×</text>
+  <line x1="608.3" y1="146" x2="608.3" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="608.3" y="638" text-anchor="middle" class="axis">16×</text>
+  <line x1="700.0" y1="146" x2="700.0" y2="622" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="700.0" y="638" text-anchor="middle" class="axis">32×</text>
+  <text x="425.0" y="658" text-anchor="middle" class="axis">time relative to Lua 5.5.1</text>
+  <text x="136" y="169.5" text-anchor="end" class="label">nbody</text>
+  <line x1="228.7" y1="165.0" x2="674.0" y2="165.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="228.7" cy="165.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>nbody: rust-lua 2.1.0 1.013 s, 0.91× Lua 5.5.1 (1.117 s)</title></circle>
+  <circle cx="674.0" cy="165.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>nbody: luallaby 0.1.0 29.36 s, 26.3× Lua 5.5.1</title></circle>
+  <text x="836" y="169.5" text-anchor="end" class="ratio">29×</text>
+  <text x="136" y="199.5" text-anchor="end" class="label">loops</text>
+  <line x1="210.0" y1="195.0" x2="631.6" y2="195.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="210.0" cy="195.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>loops: rust-lua 2.1.0 1.174 s, 0.79× Lua 5.5.1 (1.492 s)</title></circle>
+  <circle cx="631.6" cy="195.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>loops: luallaby 0.1.0 28.45 s, 19.1× Lua 5.5.1</title></circle>
+  <text x="836" y="199.5" text-anchor="end" class="ratio">24×</text>
+  <text x="136" y="229.5" text-anchor="end" class="label">gc</text>
+  <line x1="169.4" y1="225.0" x2="583.9" y2="225.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="169.4" cy="225.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>gc: rust-lua 2.1.0 0.503 s, 0.58× Lua 5.5.1 (0.868 s)</title></circle>
+  <circle cx="583.9" cy="225.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>gc: luallaby 0.1.0 11.55 s, 13.3× Lua 5.5.1</title></circle>
+  <text x="836" y="229.5" text-anchor="end" class="ratio">23×</text>
+  <text x="136" y="259.5" text-anchor="end" class="label">spectralnorm</text>
+  <line x1="276.9" y1="255.0" x2="681.9" y2="255.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="276.9" cy="255.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>spectralnorm: rust-lua 2.1.0 1.422 s, 1.31× Lua 5.5.1 (1.089 s)</title></circle>
+  <circle cx="681.9" cy="255.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>spectralnorm: luallaby 0.1.0 30.40 s, 27.9× Lua 5.5.1</title></circle>
+  <text x="836" y="259.5" text-anchor="end" class="ratio">21×</text>
+  <text x="136" y="289.5" text-anchor="end" class="label">methods</text>
+  <line x1="228.7" y1="285.0" x2="625.0" y2="285.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="228.7" cy="285.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>methods: rust-lua 2.1.0 0.677 s, 0.91× Lua 5.5.1 (0.746 s)</title></circle>
+  <circle cx="625.0" cy="285.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>methods: luallaby 0.1.0 13.54 s, 18.1× Lua 5.5.1</title></circle>
+  <text x="836" y="289.5" text-anchor="end" class="ratio">20×</text>
+  <text x="136" y="319.5" text-anchor="end" class="label">binarytrees</text>
+  <line x1="240.6" y1="315.0" x2="636.7" y2="315.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="240.6" cy="315.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>binarytrees: rust-lua 2.1.0 0.951 s, 0.99× Lua 5.5.1 (0.959 s)</title></circle>
+  <circle cx="636.7" cy="315.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>binarytrees: luallaby 0.1.0 19.02 s, 19.8× Lua 5.5.1</title></circle>
+  <text x="836" y="319.5" text-anchor="end" class="ratio">20×</text>
+  <text x="136" y="349.5" text-anchor="end" class="label">fib</text>
+  <line x1="271.5" y1="345.0" x2="666.9" y2="345.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="271.5" cy="345.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>fib: rust-lua 2.1.0 0.756 s, 1.25× Lua 5.5.1 (0.604 s)</title></circle>
+  <circle cx="666.9" cy="345.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>fib: luallaby 0.1.0 15.04 s, 24.9× Lua 5.5.1</title></circle>
+  <text x="836" y="349.5" text-anchor="end" class="ratio">20×</text>
+  <text x="136" y="379.5" text-anchor="end" class="label">closures</text>
+  <line x1="259.3" y1="375.0" x2="603.7" y2="375.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="259.3" cy="375.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>closures: rust-lua 2.1.0 0.397 s, 1.14× Lua 5.5.1 (0.348 s)</title></circle>
+  <circle cx="603.7" cy="375.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>closures: luallaby 0.1.0 5.37 s, 15.5× Lua 5.5.1</title></circle>
+  <text x="836" y="379.5" text-anchor="end" class="ratio">14×</text>
+  <text x="136" y="409.5" text-anchor="end" class="label">sort</text>
+  <line x1="263.6" y1="405.0" x2="590.4" y2="405.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="263.6" cy="405.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>sort: rust-lua 2.1.0 0.915 s, 1.18× Lua 5.5.1 (0.775 s)</title></circle>
+  <circle cx="590.4" cy="405.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>sort: luallaby 0.1.0 10.83 s, 14.0× Lua 5.5.1</title></circle>
+  <text x="836" y="409.5" text-anchor="end" class="ratio">12×</text>
+  <text x="136" y="439.5" text-anchor="end" class="label">coroutines</text>
+  <line x1="248.3" y1="435.0" x2="549.5" y2="435.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="248.3" cy="435.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>coroutines: rust-lua 2.1.0 0.572 s, 1.05× Lua 5.5.1 (0.544 s)</title></circle>
+  <circle cx="549.5" cy="435.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>coroutines: luallaby 0.1.0 5.58 s, 10.3× Lua 5.5.1</title></circle>
+  <text x="836" y="439.5" text-anchor="end" class="ratio">9.8×</text>
+  <text x="136" y="469.5" text-anchor="end" class="label">coroutine_loops</text>
+  <line x1="216.1" y1="465.0" x2="515.4" y2="465.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="216.1" cy="465.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>coroutine_loops: rust-lua 2.1.0 0.653 s, 0.82× Lua 5.5.1 (0.792 s)</title></circle>
+  <circle cx="515.4" cy="465.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>coroutine_loops: luallaby 0.1.0 6.28 s, 7.9× Lua 5.5.1</title></circle>
+  <text x="836" y="469.5" text-anchor="end" class="ratio">9.6×</text>
+  <text x="136" y="499.5" text-anchor="end" class="label">callbacks</text>
+  <line x1="281.3" y1="495.0" x2="702.0" y2="495.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <path d="M702.0,490.0 L711.0,495.0 L702.0,500.0 Z" fill="#f47230"/>
+  <circle cx="281.3" cy="495.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>callbacks: rust-lua 2.1.0 0.503 s, 1.35× Lua 5.5.1 (0.373 s)</title></circle>
+  <text x="836" y="499.0" text-anchor="end" class="unfinished">stopped after 300 s</text>
+  <text x="136" y="529.5" text-anchor="end" class="label">strings</text>
+  <line x1="205.0" y1="525.0" x2="702.0" y2="525.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <path d="M702.0,520.0 L711.0,525.0 L702.0,530.0 Z" fill="#f47230"/>
+  <circle cx="205.0" cy="525.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>strings: rust-lua 2.1.0 0.456 s, 0.76× Lua 5.5.1 (0.602 s)</title></circle>
+  <text x="836" y="529.0" text-anchor="end" class="unfinished">stopped after 300 s</text>
+  <text x="136" y="559.5" text-anchor="end" class="label">tables</text>
+  <line x1="207.8" y1="555.0" x2="702.0" y2="555.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <path d="M702.0,550.0 L711.0,555.0 L702.0,560.0 Z" fill="#f47230"/>
+  <circle cx="207.8" cy="555.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>tables: rust-lua 2.1.0 0.323 s, 0.77× Lua 5.5.1 (0.417 s)</title></circle>
+  <text x="836" y="559.0" text-anchor="end" class="unfinished">stopped after 300 s</text>
+  <line x1="24" y1="581.0" x2="836" y2="581.0" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="136" y="611.5" text-anchor="end" class="label-geo">geometric mean</text>
+  <line x1="237.6" y1="607.0" x2="614.5" y2="607.0" stroke="#cbd5e1" stroke-width="2" stroke-linecap="round"/>
+  <circle cx="237.6" cy="607.0" r="5.5" fill="#257de0" stroke="#ffffff" stroke-width="2"><title>geometric mean: rust-lua 2.1.0 0.97× Lua 5.5.1</title></circle>
+  <circle cx="614.5" cy="607.0" r="5.5" fill="#f47230" stroke="#ffffff" stroke-width="2"><title>geometric mean: luallaby 0.1.0 16.8× Lua 5.5.1</title></circle>
+  <text x="227.6" y="611.0" text-anchor="end" class="val">0.97×</text>
+  <text x="624.5" y="611.0" class="val">16.8×</text>
+  <text x="836" y="611.5" text-anchor="end" class="ratio-geo">17×</text>
+  <text x="24" y="690.0" class="footer">Median of 5 timed runs after 1 warm-up, each in a fresh process (cargo xtask bench), all on one machine back to back on 2026-12-16; rust-lua built</text>
+  <text x="24" y="707.0" class="footer">with 64-byte function alignment, rustc 1.99.1. luallaby 0.1.0 from crates.io, release build (its locked time 0.3.34 no longer compiles: updated to 0.3.44).</text>
+  <text x="24" y="724.0" class="footer">gc: luallaby overflows the default 8 MiB main-thread stack after printing its result, so it was timed with ulimit -s unlimited.</text>
+  <text x="24" y="741.0" class="footer">callbacks, strings, tables: luallaby got one run each, stopped after 300 s (Lua 5.5.1 takes 0.4–0.6 s); they are not in the geometric mean.</text>
+  <text x="24" y="758.0" class="footer">compile is left out: luallaby implements Lua 5.4 and compiles only 13 of the 34 Lua 5.5 test-suite files.</text>
+</svg>

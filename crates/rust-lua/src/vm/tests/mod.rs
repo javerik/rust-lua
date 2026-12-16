@@ -32,14 +32,24 @@ mod baselib;
 mod close;
 mod conformance;
 mod coroutine;
+mod coroutine_frames;
 mod dblib;
 mod depth;
 mod errors;
+mod fast_fns;
 mod foundation;
 mod gc_finalize;
 mod gc_generational;
 mod gc_incremental;
 mod gc_weak;
+mod hotloop;
+mod hotloop_arith;
+mod hotloop_array;
+#[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+mod hotloop_fuzz;
+mod hotloop_generic;
+mod hotloop_nested;
+mod hotloop_while;
 #[cfg(feature = "std")]
 mod io_process;
 #[cfg(feature = "std")]
@@ -48,10 +58,13 @@ mod loadlib;
 mod mathlib;
 mod memory_limit;
 mod meta;
+mod metamethod_frames;
 mod ops;
 #[cfg(feature = "std")]
 mod oslib;
+mod pcall_frames;
 mod perf_regressions;
+mod rust_calls;
 #[cfg(feature = "std")]
 mod stdio_callback;
 mod strlib;
@@ -272,7 +285,7 @@ pub(super) fn check_strlib_err(src: &str, output: &str, error: &str) {
 
 /// Opens the libraries of #12 and the `string` and `debug` libraries,
 /// which the official tests use.
-fn open_libs(state: &mut State) {
+pub(super) fn open_libs(state: &mut State) {
     state.open_string();
     state.open_table();
     state.open_math();
@@ -368,7 +381,8 @@ fn the_stack_shrinks_back_after_a_stack_overflow() {
     let mut state = buffered_state();
     let f = load(&mut state, "local function f() return 1 + f() end f()");
     state.call_function(Value::LuaFunction(f), &[]).unwrap_err();
-    assert!(state.thread.stack_size() <= super::LUA_MINSTACK * 3);
+    // The slots in use and the next frame's register window (#159).
+    assert!(state.thread.stack_size() <= state.thread.live_len() + 256);
     // The overflow can happen again: the stack is not stuck at the size
     // for handling the error.
     let f = load(&mut state, "local function f() return 1 + f() end f()");

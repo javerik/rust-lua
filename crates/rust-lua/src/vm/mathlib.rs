@@ -17,7 +17,7 @@ use super::{LuaError, State};
 use crate::heap::Gc;
 use crate::number::{F2I, float_to_int};
 use crate::table::Table;
-use crate::value::{Payload, RustFn, Value};
+use crate::value::{FastFn, Payload, RustFn, Value};
 
 /// The functions of the library (`mathlib`), in the reference order; the
 /// placeholders `random`, `randomseed`, `pi`, `huge`, `maxinteger` and
@@ -56,6 +56,17 @@ pub(super) fn open(state: &mut State) {
     let Ok(lib) = state.new_lib_table(&FUNCS) else {
         return;
     };
+    // The functions `OP_CALL` may run in place ([`call_fast`], #149).
+    for (name, kind) in [
+        ("sqrt", FastFn::Sqrt),
+        ("abs", FastFn::Abs),
+        ("floor", FastFn::Floor),
+        ("ceil", FastFn::Ceil),
+    ] {
+        if let Ok(f) = state.raw_get_str(lib, name) {
+            state.mark_fast(f, kind);
+        }
+    }
     let _ = state.raw_set_str(lib, "pi", Value::Float(core::f64::consts::PI));
     let _ = state.raw_set_str(lib, "huge", Value::Float(f64::INFINITY));
     let _ = state.raw_set_str(lib, "maxinteger", Value::Integer(i64::MAX));
@@ -144,6 +155,29 @@ fn pushnumint(state: &mut State, d: f64) -> Result<(), LuaError> {
     state.push(match float_to_int(d, F2I::Exact) {
         Some(n) => Value::Integer(n),
         None => Value::Float(d),
+    })
+}
+
+/// `math.sqrt`, `math.abs`, `math.floor` or `math.ceil` (`kind`) of a
+/// number `v`, run in place by `OP_CALL` (#149): the same results as
+/// [`sqrt`], [`abs`], [`floor`] and [`ceil`]; `None` for any other argument,
+/// which the general call then reports.
+#[inline(always)]
+pub(super) fn call_fast(kind: FastFn, v: Value) -> Option<Value> {
+    let nint = |d: f64| match float_to_int(d, F2I::Exact) {
+        Some(n) => Value::Integer(n),
+        None => Value::Float(d),
+    };
+    Some(match (kind, v) {
+        (FastFn::Sqrt, Value::Float(x)) => Value::Float(m::sqrt(x)),
+        #[allow(clippy::cast_precision_loss)]
+        (FastFn::Sqrt, Value::Integer(n)) => Value::Float(m::sqrt(n as f64)),
+        (FastFn::Abs, Value::Integer(n)) => Value::Integer(n.wrapping_abs()),
+        (FastFn::Abs, Value::Float(x)) => Value::Float(x.abs()),
+        (FastFn::Floor | FastFn::Ceil, Value::Integer(_)) => v,
+        (FastFn::Floor, Value::Float(x)) => nint(m::floor(x)),
+        (FastFn::Ceil, Value::Float(x)) => nint(m::ceil(x)),
+        _ => return None,
     })
 }
 

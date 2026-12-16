@@ -37,10 +37,10 @@
 //! pending to-be-closed variables ([`State::close_thread`]). A coroutine
 //! that closes itself unwinds to its resume with [`Status::CloseSelf`].
 
-use super::stack::EXTRA_STACK;
+use super::stack::{EXTRA_STACK, FAST_WINDOW_STACK_LEN};
 use super::{LuaError, State, Status};
 use crate::heap::Gc;
-use crate::value::{CallInfo, Thread, ThreadStatus, Value};
+use crate::value::{CallInfo, LuaFunction, Thread, ThreadStatus, Value};
 
 /// The status of a coroutine as `coroutine.status` names it (`COS_*` in
 /// `lcorolib.c`).
@@ -239,22 +239,54 @@ impl State {
         self.resume_error(first, "C stack overflow")
     }
 
+    /// Continues the resumed coroutine's frame 1 after
+    /// [`try_prep_fast_yield_resume`](Self::try_prep_fast_yield_resume):
+    /// from the frame the threaded interpreter parked at the yield (#161),
+    /// unless an upvalue was joined since (`debug.upvaluejoin`), which
+    /// leaves its cached upvalues stale, or loading it.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    fn execute_parked(&mut self, parked: Option<super::Frame>) -> Result<(), LuaError> {
+        match parked {
+            Some(f) if f.uv_epoch == self.heap.upval_epoch => {
+                self.execute_protected(1, 1, Some(&(f, super::execute::FastExit::Resume)))
+            }
+            _ => self.execute(1),
+        }
+    }
+
+    /// Continues the resumed coroutine's frame 1; nothing is parked
+    /// without the threaded interpreter.
+    #[cfg(any(debug_assertions, feature = "opcode-stats"))]
+    #[inline(never)]
+    fn execute_parked(&mut self, _parked: Option<()>) -> Result<(), LuaError> {
+        self.execute(1)
+    }
+
     /// Prepares the fast path for resuming a coroutine that yielded directly
     /// from `coroutine.yield` inside its top-level Lua frame (`OP_CALL`).
     /// Returns `Ok(true)` if the frame is ready for `self.execute(1)`,
-    /// `Ok(false)` to fall back to `self.resume_yielded(1, narg)`.
+    /// `Ok(false)` to fall back to `self.resume_yielded(1, narg)`. When frame
+    /// 1 runs `parked`, the closure of the frame the threaded interpreter
+    /// parked at its yield, that yield was its `OP_CALL` (#161), and the
+    /// instruction need not be checked.
     #[cfg_attr(not(debug_assertions), inline(always))]
     #[cfg_attr(debug_assertions, inline(never))]
-    fn try_prep_fast_yield_resume(&mut self, narg: usize) -> Result<bool, LuaError> {
-        if self.thread.stack.len() < 264
-            && 264 <= self.max_lua_stack + EXTRA_STACK
+    fn try_prep_fast_yield_resume(
+        &mut self,
+        narg: usize,
+        parked: Option<Gc<LuaFunction>>,
+    ) -> Result<bool, LuaError> {
+        if self.thread.stack.len() < FAST_WINDOW_STACK_LEN
+            && FAST_WINDOW_STACK_LEN <= self.max_lua_stack + EXTRA_STACK
             && self.has_headroom(
-                264usize.saturating_sub(self.thread.stack.capacity()) * size_of::<Value>(),
+                FAST_WINDOW_STACK_LEN.saturating_sub(self.thread.stack.capacity())
+                    * size_of::<Value>(),
             )
         {
             let len = self.thread.stack.len();
-            self.thread.stack.reserve_exact(264 - len);
-            self.thread.stack.resize(264, Value::Nil);
+            self.thread.stack.reserve_exact(FAST_WINDOW_STACK_LEN - len);
+            self.thread.stack.resize(FAST_WINDOW_STACK_LEN, Value::Nil);
             self.thread.refresh_extra_bytes();
             self.heap.sync_running_thread(&self.thread);
         }
@@ -268,7 +300,7 @@ impl State {
                     && matches!(
                         self.thread.stack[f1.func],
                         Value::LuaFunction(cl)
-                            if self
+                            if parked == Some(cl) || self
                                 .heap
                                 .get(cl)
                                 .is_ok_and(|lf| {
@@ -325,8 +357,18 @@ impl State {
         } else {
             self.thread.status = ThreadStatus::Ok;
             self.thread.n_ccalls += 1;
-            match self.try_prep_fast_yield_resume(narg) {
-                Ok(true) => self.execute(1),
+            self.thread.tm_floor = self.thread.frames.len();
+            // The frame the threaded interpreter parked at the yield (#161).
+            // It is frame 1's if that frame runs its closure; the resume
+            // shape (`try_prep_fast_yield_resume`) has no other Lua frame.
+            #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+            let parked = self.thread.parked.take();
+            #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+            let parked_cl = parked.as_ref().map(|f| f.cl);
+            #[cfg(any(debug_assertions, feature = "opcode-stats"))]
+            let (parked, parked_cl): (Option<()>, Option<Gc<LuaFunction>>) = (None, None);
+            match self.try_prep_fast_yield_resume(narg, parked_cl) {
+                Ok(true) => self.execute_parked(parked),
                 Ok(false) => self.resume_yielded(1, narg),
                 Err(e) => Err(e),
             }
@@ -419,6 +461,10 @@ impl State {
     fn reset_thread(&mut self) -> Result<Option<LuaError>, LuaError> {
         let status = self.thread.status;
         // `resetCI`
+        #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+        {
+            self.thread.parked = None;
+        }
         self.thread.frames.truncate(1);
         self.thread.clear_cont_from(1);
         self.thread.frames[0] = CallInfo::base();

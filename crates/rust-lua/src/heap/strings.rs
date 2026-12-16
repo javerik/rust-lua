@@ -20,6 +20,15 @@ use crate::value::LuaString;
 /// reference; strings of the standard library alone fill a good part).
 const MIN_CAPACITY: usize = 128;
 
+/// Whether `len` entries fit in `capacity` slots: the load factor stays at
+/// most 3/4. Rebuilding sizes the table for at most 1/4, so it grows
+/// fourfold, as often as it did with a limit of 1/2, and ends up half as
+/// large: 20,000 strings take 32,768 slots instead of 131,072.
+#[inline(always)]
+const fn fits(len: usize, capacity: usize) -> bool {
+    len * 4 <= capacity * 3
+}
+
 /// A slot of the table (`16` bytes).
 #[derive(Clone, Copy)]
 struct Slot {
@@ -91,7 +100,7 @@ impl StringTable {
 
     /// The interned string with these `bytes` and `hash`, if any. `strings`
     /// is the heap's string arena.
-    #[cfg(test)]
+    #[cfg(any(test, all(feature = "jit", not(feature = "opcode-stats"))))]
     pub(crate) fn find(
         &self,
         strings: &Arena<LuaString>,
@@ -122,8 +131,8 @@ impl StringTable {
     }
 
     /// Looks up `bytes` with `hash`, or returns the empty slot at the end of
-    /// the probe path (`Err(Some(i))`) if inserting will stay within the 50%
-    /// load factor, or `Err(None)` if the table needs to grow first.
+    /// the probe path (`Err(Some(i))`) if inserting will stay within the
+    /// maximum load factor, or `Err(None)` if the table needs to grow first.
     #[inline]
     pub(crate) fn find_or_slot(
         &self,
@@ -141,7 +150,7 @@ impl StringTable {
             let slot = self.slots[i];
             match slot.string {
                 None => {
-                    return Err(if (self.len + 1) * 2 <= cap {
+                    return Err(if fits(self.len + 1, cap) {
                         Some(i)
                     } else {
                         None
@@ -181,7 +190,7 @@ impl StringTable {
     /// Adds `string`, whose hash is `hash`. The caller has checked that no
     /// equal string is interned.
     pub(crate) fn insert(&mut self, hash: u32, string: Gc<LuaString>, strings: &Arena<LuaString>) {
-        if (self.len + 1) * 2 > self.slots.len() {
+        if !fits(self.len + 1, self.slots.len()) {
             self.purge(strings, 1);
         }
         let mask = self.mask();
@@ -235,9 +244,9 @@ impl StringTable {
     }
 
     /// Re-inserts every entry into `capacity` empty slots (a power of two
-    /// that keeps the load factor at most 1/2).
+    /// within the maximum load factor).
     fn rebuild(&mut self, capacity: usize) {
-        debug_assert!(capacity.is_power_of_two() && self.len * 2 <= capacity);
+        debug_assert!(capacity.is_power_of_two() && fits(self.len, capacity));
         let old = core::mem::replace(&mut self.slots, vec![Slot::EMPTY; capacity]);
         let mask = self.mask();
         for slot in old {
@@ -358,7 +367,7 @@ mod tests {
             .collect();
         assert_eq!(table.len(), 1000);
         assert!(table.capacity().is_power_of_two());
-        assert!(table.len() * 2 <= table.capacity());
+        assert!(fits(table.len(), table.capacity()));
         for (i, &h) in handles.iter().enumerate() {
             let bytes = format!("s{i}");
             assert_eq!(

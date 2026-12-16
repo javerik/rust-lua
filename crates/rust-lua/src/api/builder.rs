@@ -69,10 +69,15 @@ impl LuaBuilder {
     /// any message handler or building a traceback.
     ///
     /// Because the limit applies to an estimate (for example, arena slab
-    /// growth and small allocations between checks are not included),
-    /// actual memory use can transiently overshoot the configured limit by
-    /// a bounded margin. A real failure of the global allocator still
-    /// aborts the process.
+    /// growth, `Vec` doubling transients, and small allocations between checks
+    /// are not included), actual memory use can transiently overshoot the
+    /// configured limit by a bounded margin. On `riscv32imc-unknown-none-elf`
+    /// with `embedded-alloc`, true heap use is ~1.9x the estimate at rest and
+    /// peaks at ~2.0x the configured limit during incremental table/string
+    /// growth (while pre-checked bulk allocations such as `string.rep` stay
+    /// below the limit); see `docs/embedded.md`. Budget roughly 2.5x headroom
+    /// in the physical heap pool, as a real failure of the global allocator
+    /// still aborts the process.
     ///
     /// Without calling this method, no memory limit is enforced.
     ///
@@ -153,7 +158,7 @@ impl LuaBuilder {
     /// ```
     pub fn build(self) -> Lua {
         let mut lua = Lua::empty();
-        lua.state.max_c_calls = self.max_c_calls;
+        lua.state.set_max_c_calls(self.max_c_calls);
         lua.state.max_lua_stack = self.max_lua_stack;
         match self.libs {
             Some(libs) => {

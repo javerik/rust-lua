@@ -53,6 +53,26 @@ pub enum Value {
     Function(Function),
     /// A full userdata.
     Userdata(AnyUserData),
+    /// A Lua thread (coroutine).
+    ///
+    /// ```
+    /// use rust_lua::{Lua, Value};
+    ///
+    /// let mut lua = Lua::new();
+    /// let value: Value = lua.eval("return coroutine.create(function() end)").unwrap();
+    /// assert!(value.as_thread().is_some());
+    /// assert_eq!(value.type_name(), "thread");
+    /// ```
+    Thread(Thread),
+    /// A light userdata pointer (`lua_pushlightuserdata`).
+    ///
+    /// ```
+    /// use rust_lua::Value;
+    ///
+    /// assert_eq!(Value::LightUserdata(42).type_name(), "userdata");
+    /// assert_eq!(Value::LightUserdata(42).to_string(), "userdata");
+    /// ```
+    LightUserdata(u64),
 }
 
 impl Value {
@@ -72,7 +92,8 @@ impl Value {
             Value::String(_) => "string",
             Value::Table(_) => "table",
             Value::Function(_) => "function",
-            Value::Userdata(_) => "userdata",
+            Value::Userdata(_) | Value::LightUserdata(_) => "userdata",
+            Value::Thread(_) => "thread",
         }
     }
 
@@ -170,6 +191,23 @@ impl Value {
             _ => None,
         }
     }
+
+    /// The thread, if the value is a Lua thread (coroutine).
+    ///
+    /// ```
+    /// use rust_lua::{Lua, Value};
+    ///
+    /// let mut lua = Lua::new();
+    /// let value: Value = lua.eval("return coroutine.create(function() end)").unwrap();
+    /// assert!(value.as_thread().is_some());
+    /// assert!(Value::Nil.as_thread().is_none());
+    /// ```
+    pub fn as_thread(&self) -> Option<Thread> {
+        match self {
+            Value::Thread(thread) => Some(thread.clone()),
+            _ => None,
+        }
+    }
 }
 
 impl fmt::Display for Value {
@@ -189,7 +227,8 @@ impl fmt::Display for Value {
             Value::String(bytes) => f.write_str(&String::from_utf8_lossy(bytes)),
             Value::Table(_) => f.write_str("table"),
             Value::Function(_) => f.write_str("function"),
-            Value::Userdata(_) => f.write_str("userdata"),
+            Value::Userdata(_) | Value::LightUserdata(_) => f.write_str("userdata"),
+            Value::Thread(_) => f.write_str("thread"),
         }
     }
 }
@@ -214,6 +253,8 @@ impl PartialEq for Value {
             (Value::Table(a), Value::Table(b)) => a.same(b),
             (Value::Function(a), Value::Function(b)) => a.same(b),
             (Value::Userdata(a), Value::Userdata(b)) => a.same(b),
+            (Value::Thread(a), Value::Thread(b)) => a.same(b),
+            (Value::LightUserdata(a), Value::LightUserdata(b)) => a == b,
             _ => false,
         }
     }
@@ -362,9 +403,7 @@ impl Table {
     /// assigned or cleared during a traversal, but not added.
     ///
     /// A key that is not in the table fails with the reference's
-    /// `invalid key to 'next'`, an [`ErrorKind::Runtime`] error. An entry
-    /// that [`Value`] cannot represent (a thread or a light userdata) fails
-    /// with [`ErrorKind::Conversion`].
+    /// `invalid key to 'next'`, an [`ErrorKind::Runtime`] error.
     ///
     /// [`ErrorKind::Runtime`]: crate::ErrorKind::Runtime
     /// [`ErrorKind::Conversion`]: crate::ErrorKind::Conversion
@@ -402,9 +441,7 @@ impl Table {
     }
 
     /// Every entry of the table in traversal order, without metamethods
-    /// (`lua_next` in a loop): `__pairs` is not called. An entry that [`Value`]
-    /// cannot represent (a thread or a light userdata) fails with
-    /// [`ErrorKind::Conversion`](crate::ErrorKind::Conversion).
+    /// (`lua_next` in a loop): `__pairs` is not called.
     ///
     /// ```
     /// use rust_lua::{Lua, Table, Value};
@@ -685,6 +722,95 @@ impl From<Function> for Value {
     }
 }
 
+/// A rooted Lua thread (coroutine).
+///
+/// ```
+/// use rust_lua::{Lua, Value};
+///
+/// let mut lua = Lua::new();
+/// let value: Value = lua.eval("return coroutine.create(function() end)").unwrap();
+/// let thread = value.as_thread().unwrap();
+/// assert_eq!(value.type_name(), "thread");
+/// assert!(thread.equals(&thread));
+/// ```
+#[derive(Debug)]
+pub struct Thread {
+    inner: RawValue,
+    roots: RustRoots,
+    root: RootId,
+}
+
+impl Thread {
+    /// A thread value with a root in `roots`.
+    pub(crate) fn from_raw(roots: &RustRoots, inner: RawValue) -> Thread {
+        debug_assert!(matches!(inner, RawValue::Thread(_)));
+        Thread {
+            inner,
+            roots: roots.clone(),
+            root: roots.add(inner),
+        }
+    }
+
+    /// Whether two handles refer to the same thread in the same state.
+    ///
+    /// ```
+    /// use rust_lua::{Lua, Value};
+    ///
+    /// let mut lua = Lua::new();
+    /// let value: Value = lua.eval("return coroutine.create(function() end)").unwrap();
+    /// let thread = value.as_thread().unwrap();
+    /// assert!(thread.equals(&thread));
+    /// ```
+    pub fn equals(&self, other: &Thread) -> bool {
+        self.same(other)
+    }
+
+    /// The value as a [`Value`].
+    ///
+    /// ```
+    /// use rust_lua::{Lua, Value};
+    ///
+    /// let mut lua = Lua::new();
+    /// let value: Value = lua.eval("return coroutine.create(function() end)").unwrap();
+    /// let thread = value.as_thread().unwrap();
+    /// assert_eq!(thread.to_value().type_name(), "thread");
+    /// ```
+    pub fn to_value(&self) -> Value {
+        Value::Thread(self.clone())
+    }
+
+    fn same(&self, other: &Thread) -> bool {
+        match (self.inner, other.inner) {
+            (RawValue::Thread(left), RawValue::Thread(right)) => {
+                self.roots.same(&other.roots) && left == right
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Clone for Thread {
+    fn clone(&self) -> Thread {
+        Thread {
+            inner: self.inner,
+            roots: self.roots.clone(),
+            root: self.roots.add(self.inner),
+        }
+    }
+}
+
+impl Drop for Thread {
+    fn drop(&mut self) {
+        self.roots.remove(self.root);
+    }
+}
+
+impl From<Thread> for Value {
+    fn from(thread: Thread) -> Value {
+        Value::Thread(thread)
+    }
+}
+
 /// Converts an internal value to a public one, rooting it if it is a heap
 /// object.
 pub(super) fn from_raw(state: &State, roots: &RustRoots, value: RawValue) -> Result<Value, Error> {
@@ -705,14 +831,8 @@ pub(super) fn from_raw(state: &State, roots: &RustRoots, value: RawValue) -> Res
             Value::Function(Function::from_raw(roots, value))
         }
         RawValue::Userdata(_) => Value::Userdata(AnyUserData::from_raw(roots, value)),
-        RawValue::Thread(_) => {
-            return Err(Error::conversion("a thread value cannot be converted"));
-        }
-        RawValue::LightUserdata(_) => {
-            return Err(Error::conversion(
-                "a light userdata value cannot be converted",
-            ));
-        }
+        RawValue::Thread(_) => Value::Thread(Thread::from_raw(roots, value)),
+        RawValue::LightUserdata(value) => Value::LightUserdata(value),
     })
 }
 
@@ -753,6 +873,15 @@ pub(super) fn into_raw(
             }
             userdata.inner()
         }
+        Value::Thread(thread) => {
+            if !thread.roots.same(roots) {
+                return Err(Error::conversion(
+                    "cannot use a thread from a different Lua state",
+                ));
+            }
+            thread.inner
+        }
+        Value::LightUserdata(value) => RawValue::LightUserdata(value),
     })
 }
 
@@ -915,25 +1044,25 @@ mod tests {
 
     #[cfg(all(feature = "compiler", feature = "lib-coroutine"))]
     #[test]
-    fn traversal_reports_values_it_cannot_represent() {
+    fn traversal_represents_threads_and_light_userdata() {
         let mut lua = Lua::new();
         let table: Table = lua
             .eval("return {coroutine.create(function() end)}")
             .unwrap();
-        let error = table.pairs(&mut lua).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Conversion);
-        let error = table.next(&mut lua, Value::Nil).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Conversion);
+        let entries = table.pairs(&mut lua).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0].1, Value::Thread(_)));
+        assert_eq!(entries[0].1.type_name(), "thread");
+        let (next_key, _) = table.next(&mut lua, Value::Nil).unwrap().unwrap();
+        assert_eq!(next_key, Value::Integer(1));
 
         let light_table: Table = lua
             .eval("local x = 1; local function f() return x end; return {debug.upvalueid(f, 1)}")
             .unwrap();
-        let error = light_table.pairs(&mut lua).unwrap_err();
-        assert_eq!(error.kind(), ErrorKind::Conversion);
-        assert_eq!(
-            error.message(),
-            "a light userdata value cannot be converted"
-        );
+        let entries = light_table.pairs(&mut lua).unwrap();
+        assert_eq!(entries.len(), 1);
+        assert!(matches!(entries[0].1, Value::LightUserdata(_)));
+        assert_eq!(entries[0].1.type_name(), "userdata");
     }
 
     #[cfg(feature = "compiler")]

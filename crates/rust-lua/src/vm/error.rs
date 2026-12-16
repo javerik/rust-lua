@@ -78,7 +78,7 @@ use super::execute::is_false;
 use crate::compile::opcodes::{OpCode, arg_a, arg_k, get_opcode};
 use crate::heap::StaleHandle;
 use crate::table::TableError;
-use crate::value::{Continuation, KStatus, Value, cist};
+use crate::value::{Continuation, FastFn, KStatus, Value, cist};
 
 /// The message of an internal error caused by a stale handle.
 pub(crate) const STALE_MESSAGE: &str = "stale handle (interpreter bug)";
@@ -175,6 +175,19 @@ impl From<TableError> for LuaError {
     }
 }
 
+/// Action after unwinding one flat coroutine boundary in [`State::recover_in_run`] (#162).
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+enum FlatUnwind {
+    /// Continue execution in the resumer at frame `ci`.
+    Continue(usize),
+    /// Propagate error `LuaError` into the resumer (e.g. `aux_wrap` re-raising).
+    Propagate(LuaError),
+}
+
 impl State {
     // ------------------------------------------------------------------
     // Raising errors
@@ -259,8 +272,14 @@ impl State {
             let mut cont = th.get_cont(ci);
             cont.k = k;
             th.set_cont(ci, cont);
-        } else if !th.continuations.is_empty() {
-            th.clear_cont_from(ci);
+        } else {
+            if !th.continuations.is_empty() {
+                th.clear_cont_from(ci);
+            }
+            // Without a continuation, this frame is popped immediately on
+            // resume (`poscall`), so it does not need `LUA_MINSTACK` headroom
+            // while suspended (#154).
+            th.frames[ci].top = th.top;
         }
         th.frames[ci].nres = nresults as u32;
         LuaError {
@@ -317,7 +336,8 @@ impl State {
                     return Err(e); // a `__close` closed the coroutine
                 }
                 self.thread.top = level;
-                self.thread.shrink_stack(self.max_lua_stack);
+                self.thread
+                    .shrink_stack_after_error(self.max_lua_stack, e.status != Status::Memory);
                 self.heap.sync_running_thread(&self.thread);
                 self.thread.errfunc = old_errfunc;
                 Err(e)
@@ -593,7 +613,8 @@ impl State {
                 // object (`luaF_close`); this may yield or fail again.
                 let func = self.close(cont.funcidx as usize, Some(status))?;
                 self.set_error_obj(func, &e);
-                self.thread.shrink_stack(self.max_lua_stack);
+                self.thread
+                    .shrink_stack_after_error(self.max_lua_stack, status != Status::Memory);
                 self.heap.sync_running_thread(&self.thread);
                 self.thread.frames[ci].set_recst(None);
                 KStatus::Error(status)
@@ -602,6 +623,227 @@ impl State {
         self.thread.frames[ci].status &= !cist::YPCALL;
         self.thread.errfunc = cont.old_errfunc as usize;
         Ok(status)
+    }
+
+    /// The topmost frame above frame `base` that runs a protected call the
+    /// threaded interpreter pushed (#159, [`cist::PCALLED`]), which recovers
+    /// from an error of its run (`findpcall`). Rust frames reuse its bit for
+    /// the recovered status.
+    /// After error `e` in a run of the interpreter loop whose `FRESH` frame
+    /// is `base` (and whose flat-coroutine boundaries start at `resume_base`,
+    /// #162): unwinds any flat-entered coroutine boundary first, then recovers
+    /// at the topmost protected call's frame of the run (#159,
+    /// [`find_pcall_frame`](Self::find_pcall_frame)) and returns the frame to
+    /// go on with; an error of the recovery goes to the next boundary or
+    /// `pcall` frame. `Err` is the error for the run to return: a yield, a
+    /// closing coroutine, or one no boundary or `pcall` frame catches.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn recover_in_run(
+        &mut self,
+        base: usize,
+        #[cfg(feature = "lib-coroutine")] resume_base: usize,
+        mut e: LuaError,
+    ) -> Result<usize, LuaError> {
+        loop {
+            #[cfg(feature = "lib-coroutine")]
+            if self.flat_resumes.len() > resume_base {
+                match self.unwind_flat_resume(e)? {
+                    FlatUnwind::Continue(ci) => return Ok(ci),
+                    FlatUnwind::Propagate(next) => {
+                        e = next;
+                        continue;
+                    }
+                }
+            }
+            if e.passes_protected() {
+                return Err(e);
+            }
+            let Some(callee) = self.find_pcall_frame(base) else {
+                return Err(e);
+            };
+            match self.recover_pcall_frame(callee, e) {
+                Ok(()) => return Ok(callee - 2),
+                Err(next) => e = next,
+            }
+        }
+    }
+
+    /// Unwinds one flat-entered coroutine boundary (#162) on a general yield
+    /// (`Status::Yield`), self-close (`Status::CloseSelf`), or error (`lua_resume`,
+    /// `auxresume`, `auxwrap`).
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn unwind_flat_resume(&mut self, e: LuaError) -> Result<FlatUnwind, LuaError> {
+        if e.is_yield() {
+            self.thread.status = crate::value::ThreadStatus::Yield;
+            let nres = self.ci().nres as usize;
+            return match self.finish_flat_return_nres(nres) {
+                Ok(ci) => Ok(FlatUnwind::Continue(ci)),
+                Err(next) => Ok(FlatUnwind::Propagate(next)),
+            };
+        }
+        if e.status == Status::CloseSelf {
+            if !matches!(self.thread.status, crate::value::ThreadStatus::Error(_)) {
+                return match self.finish_flat_return_nres(0) {
+                    Ok(ci) => Ok(FlatUnwind::Continue(ci)),
+                    Err(next) => Ok(FlatUnwind::Propagate(next)),
+                };
+            }
+        } else {
+            // An error kills the coroutine. Its frames stay; the error object
+            // goes on top of its stack (`luaD_seterrorobj`, matching `run_resume`).
+            self.thread.status = crate::value::ThreadStatus::Error(e.status);
+            let obj = self.error_object(&e);
+            let top = self.thread.top;
+            self.thread.stack[top] = obj;
+            self.thread.top = top + 1;
+            let last_ci = self.thread.frames.len() - 1;
+            self.thread.frames[last_ci].top = top + 1;
+        }
+        let flat = self.flat_resumes.pop().expect("flat resume boundary");
+        let co = self.thread_ref;
+        let prev = self.resumers.pop().expect("resumer exists");
+        let ok = self.heap.switch_thread_and_move_results(
+            co,
+            prev,
+            &mut self.thread,
+            1,
+            1,
+            self.max_lua_stack,
+        )?;
+        self.thread_ref = prev;
+        self.thread.parked = None;
+        if !flat.frame_pushed() {
+            let func = flat.func as usize;
+            let first = func + 1 + usize::from(flat.is_resume());
+            self.thread.push_frame(crate::value::CallInfo::rust(
+                func,
+                first,
+                i32::from(flat.nresults),
+                cist::C,
+            ));
+        }
+        if !ok {
+            self.heap.get_mut(co)?.clear_dead();
+            let msg = self.heap.new_string(b"too many results to resume");
+            self.push(Value::String(msg))?;
+        }
+        let resumer_ci = flat.ci as usize;
+        if flat.is_resume() {
+            let first = self.thread.top - 1;
+            self.thread.stack[first - 1] = Value::Boolean(false);
+            match self.poscall(resumer_ci + 1, 2) {
+                Ok(()) => Ok(FlatUnwind::Continue(resumer_ci)),
+                Err(next) => Ok(FlatUnwind::Propagate(next)),
+            }
+        } else {
+            match super::corolib::finish_aux_wrap_error(self, co) {
+                Ok(err) | Err(err) => Ok(FlatUnwind::Propagate(err)),
+            }
+        }
+    }
+
+    /// The topmost frame of a protected call that the threaded interpreter
+    /// pushed (#159, [`cist::PCALLED`]) in the run whose `FRESH` frame is
+    /// `base`. The run's frames end below the next `FRESH` frame: above it
+    /// lie the frames of the runs nested in this one that the error left,
+    /// which hold no such frame (each recovered at its own), so the search
+    /// goes up from `base` and stops there. Every run the error passes
+    /// through thus reads only its own frames, not the whole stack again.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    pub(crate) fn find_pcall_frame(&self, base: usize) -> Option<usize> {
+        let mut found = None;
+        for (ci, frame) in self.thread.frames.iter().enumerate().skip(base + 1) {
+            if frame.status & cist::FRESH != 0 {
+                break;
+            }
+            if frame.is_lua() && frame.status & cist::PCALLED != 0 {
+                found = Some(ci);
+            }
+        }
+        found
+    }
+
+    /// The slots that `pcall` frame `ci` (#159) keeps below its function:
+    /// `true` for `pcall`; `msgh` and `true` above `f` for `xpcall`
+    /// (`f, msgh, true, f, args`).
+    fn pcall_frame_extra(&self, ci: usize) -> usize {
+        let Value::RustFunction(h) = self.thread.stack[self.thread.frames[ci].func] else {
+            return 1;
+        };
+        match self.fast_fns.slots.get(h.index() as usize) {
+            Some(Some((g, FastFn::XPCall))) if *g == h => 3,
+            _ => 1,
+        }
+    }
+
+    /// Returns from `pcall` frame `ci` that the threaded interpreter pushed
+    /// (#159) after its function returned its results above it, restoring
+    /// the `n_ccalls` and message handler the frame kept: `true` and the
+    /// results (`finishpcall`).
+    pub(crate) fn finish_pcall_frame(&mut self, ci: usize) -> Result<(), LuaError> {
+        let frame = self.thread.frames[ci];
+        self.thread.n_ccalls = frame.savedpc;
+        self.thread.errfunc = frame.nres as usize;
+        let first = frame.func + self.pcall_frame_extra(ci);
+        let n = self.thread.top - first;
+        self.poscall(ci, n)
+    }
+
+    /// Recovers from error `e` in the protected call whose function's frame
+    /// `ci` the threaded interpreter pushed (#159, [`cist::PCALLED`]), as
+    /// [`pcall_raw`](Self::pcall_raw) and `finishpcall` do for
+    /// [`pcall_k`](Self::pcall_k): drops the frames above the `pcall` frame
+    /// below it, restores the C-call counts, the hook flag and the message
+    /// handler, closes the upvalues and to-be-closed variables from the
+    /// function's slot, and returns `false` and the error object from the
+    /// `pcall` to its caller. `Err` is the error to recover from further
+    /// down: one of a `__close` that closed the coroutine, or of the return.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    pub(crate) fn recover_pcall_frame(&mut self, ci: usize, e: LuaError) -> Result<(), LuaError> {
+        let pci = ci - 1;
+        let frame = self.thread.frames[pci];
+        let level = frame.func + self.pcall_frame_extra(pci) + 1;
+        self.thread.frames.truncate(pci + 1);
+        self.thread.clear_cont_from(pci + 1);
+        self.thread.n_ccalls = frame.savedpc;
+        self.thread.nny = frame.nextraargs;
+        // `in_hook` (`allowhook`) is what it was at the push: a hook call
+        // only starts with it clear and clears it again, also on an error,
+        // and a protected call inside restores its own.
+        let e = self.close_protected(level, e);
+        if e.passes_protected() {
+            return Err(e); // a `__close` closed the coroutine
+        }
+        self.thread.top = level;
+        self.thread
+            .shrink_stack_after_error(self.max_lua_stack, e.status != Status::Memory);
+        self.heap.sync_running_thread(&self.thread);
+        self.thread.errfunc = frame.nres as usize;
+        self.set_error_obj(level, &e);
+        let msg = self.thread.stack[level];
+        self.push(Value::Boolean(false))?;
+        self.push(msg)?;
+        self.poscall(pci, 2)
+    }
+
+    /// After a metamethod frame that the threaded interpreter pushed
+    /// returned (#150; `status` is its status, with [`cist::TMRES`]) with
+    /// its result on top: uncounts it from `n_ccalls` unless it survived a
+    /// yield ([`ThreadInner::tm_floor`](crate::value::ThreadInner)) and
+    /// completes the caller `ci`'s instruction.
+    pub(crate) fn finish_tm_return(&mut self, ci: usize) -> Result<(), LuaError> {
+        if ci + 1 >= self.thread.tm_floor {
+            self.thread.n_ccalls -= 1;
+        }
+        self.finish_op(ci)
     }
 
     /// Completes the instruction of Lua frame `ci` that a call of a

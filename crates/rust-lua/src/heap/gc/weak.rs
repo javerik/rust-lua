@@ -210,7 +210,7 @@ impl Heap {
             if let Some(mt) = table.metatable() {
                 tracer.mark(mt);
             }
-            let mut has_clears = !table.array_part().is_empty();
+            let mut has_clears = table.array_size() != 0;
             for (key, value) in table.node_entries() {
                 tracer.mark_value(key);
                 if !has_clears && heap.is_cleared(value) {
@@ -244,7 +244,7 @@ impl Heap {
             let mut marked = false;
             let mut has_clears = false;
             let mut has_white_white = false;
-            for &value in table.array_part() {
+            for value in table.array_view().collectables() {
                 if heap.is_white(value) {
                     marked = true;
                     tracer.mark_value(value);

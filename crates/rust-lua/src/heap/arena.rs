@@ -22,6 +22,7 @@ const FIRST_GEN: NonZeroU32 = NonZeroU32::MIN;
 /// It is a slot index and a generation (8 bytes), and `Copy` whatever `T` is.
 /// Two handles are equal when they name the same slot and generation, that is,
 /// the same object.
+#[derive(zerocopy::TryFromBytes)]
 #[repr(transparent)]
 pub(crate) struct Gc<T> {
     bits: NonZeroU64,
@@ -135,6 +136,8 @@ pub(crate) enum Color {
     White1,
     Gray,
     Black,
+    /// Fixed object (`luaC_fix`): always old, never marked and never swept.
+    Fixed,
 }
 
 impl Color {
@@ -410,7 +413,10 @@ impl<T> Arena<T> {
     }
 
     /// The object `h` names mutably together with its GC color.
-    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[cfg(all(
+        any(not(debug_assertions), feature = "jit"),
+        not(feature = "opcode-stats")
+    ))]
     #[inline(always)]
     pub(crate) fn get_mut_with_color(&mut self, h: Gc<T>) -> Result<(&mut T, Color), StaleHandle> {
         if let Some(slot) = self.slots.get_mut(h.index() as usize) {
@@ -425,7 +431,8 @@ impl<T> Arena<T> {
     }
 
     /// Two distinct objects `a` and `b`, mutably.
-    #[inline]
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline)]
     pub(crate) fn get2_mut(&mut self, a: Gc<T>, b: Gc<T>) -> Result<(&mut T, &mut T), StaleHandle> {
         let ia = a.index() as usize;
         let ib = b.index() as usize;
@@ -519,6 +526,27 @@ impl<T> Arena<T> {
         Ok(())
     }
 
+    /// Marks the object `h` names as fixed (`luaC_fix`): always `Color::Fixed`
+    /// and `Age::Old`, never marked and never swept, and removed from the
+    /// young list when it is the most recently listed slot. Returns `Ok(Some)`
+    /// with the object the first time it is fixed, or `Ok(None)` if it was
+    /// already fixed.
+    pub(crate) fn fix(&mut self, h: Gc<T>) -> Result<Option<&T>, StaleHandle> {
+        let index = h.index() as usize;
+        let slot = self.slot_mut(h)?;
+        if slot.color == Color::Fixed {
+            return Ok(None);
+        }
+        slot.color = Color::Fixed;
+        slot.age = Age::Old;
+        let listed = slot.listed;
+        if listed && self.young.last() == Some(&h.index()) {
+            self.young.pop();
+            self.slots[index].listed = false;
+        }
+        Ok(self.slots[index].value.as_ref())
+    }
+
     /// The sweep phase of a collection: frees every dead object (white in
     /// the white `white` is not, `isdead`), turns every other object white
     /// again (`makewhite`), calls `on_free` on the dead ones and
@@ -569,14 +597,16 @@ impl<T> Arena<T> {
                     // `insert` guarantees that every index fits in a `u32`.
                     self.free.push(index as u32);
                 }
-            } else if let Some(value) = &slot.value {
-                // `makewhite` and age `G_NEW`, as `sweeplist` does.
-                on_survive(value);
-                slot.color = white;
-                slot.age = Age::New;
-                if !slot.listed {
-                    slot.listed = true;
-                    self.young.push(index as u32);
+            } else if slot.color != Color::Fixed {
+                if let Some(value) = &slot.value {
+                    // `makewhite` and age `G_NEW`, as `sweeplist` does.
+                    on_survive(value);
+                    slot.color = white;
+                    slot.age = Age::New;
+                    if !slot.listed {
+                        slot.listed = true;
+                        self.young.push(index as u32);
+                    }
                 }
             }
         }

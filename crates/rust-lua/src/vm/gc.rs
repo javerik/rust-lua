@@ -7,9 +7,7 @@
 //! collection runs (the heap's debt), and runs the steps that
 //! `collectgarbage` asks for, and calls the `__gc` finalizers.
 
-use alloc::vec::Vec;
-
-use super::{LuaError, State, TM_N};
+use super::{LuaError, State};
 use crate::heap::{GcKind, GcRef, GcState, Roots};
 use crate::value::{Value, cist};
 
@@ -408,33 +406,42 @@ impl State {
     /// shrinks.
     ///
     /// The roots are the registry, the running thread, the threads
-    /// waiting in a resume, the metamethod names, the per-type metatables,
-    /// the public userdata metatables and [`State::rust_roots`].
+    /// waiting in a resume, the per-type metatables, the public userdata
+    /// metatables and [`State::rust_roots`]. The metamethod names, type
+    /// names and memory-error message are fixed strings (`luaC_fix`), so
+    /// collections skip them without listing them as roots.
     fn with_roots(&mut self, f: impl FnOnce(&mut crate::heap::Heap, &Roots<'_>)) {
         // Drop cached `Rc<ProtoData>` entries before collection so collected
         // prototypes do not linger in the cache.
-        for slot in self.proto_cache.iter_mut() {
-            *slot = None;
+        // Only the populated slots are visited (`proto_cache_filled`,
+        // `closure_cache_filled`): a collector step runs every few
+        // allocations, and walking all 192 slots cost more than the step's
+        // other root work.
+        let mut filled = core::mem::take(&mut self.proto_cache_filled);
+        while filled != 0 {
+            self.proto_cache[filled.trailing_zeros() as usize] = None;
+            filled &= filled - 1;
         }
+        #[cfg(not(feature = "opcode-stats"))]
+        self.clear_closure_slots();
         self.thread.clear_dead();
         // The running thread's stack grew outside the heap since the last
         // safe point: count it before the collector reads the heap size.
         self.heap.sync_running_thread(&self.thread);
-        let rust_roots = self.rust_roots.values();
-        let mut extra: Vec<Value> =
-            Vec::with_capacity(TM_N + 1 + rust_roots.len() + self.userdata_metatables.len());
-        extra.extend(self.tm_names.iter().map(|&s| Value::String(s)));
-        extra.push(Value::String(self.mem_err_msg));
-        extra.extend_from_slice(&rust_roots);
-        extra.extend(
-            self.type_metatables
-                .iter()
-                .flatten()
-                .copied()
-                .map(Value::Table),
-        );
-        extra.extend(self.userdata_metatables.values().copied().map(Value::Table));
-        let mut threads = Vec::with_capacity(2 + self.resumers.len());
+        // The root buffers are reused from step to step: a step runs every
+        // few allocations, and allocating them each time was a measurable part
+        // of it (#151).
+        let mut extra = core::mem::take(&mut self.gc_extra_roots);
+        extra.clear();
+        self.rust_roots.extend_values(&mut extra);
+        for mt in self.type_metatables.iter().flatten() {
+            extra.push(Value::Table(*mt));
+        }
+        if !self.userdata_metatables.is_empty() {
+            extra.extend(self.userdata_metatables.values().copied().map(Value::Table));
+        }
+        let mut threads = core::mem::take(&mut self.gc_thread_roots);
+        threads.clear();
         threads.extend([self.thread_ref, self.main_thread]);
         threads.extend_from_slice(&self.resumers);
         let roots = Roots {
@@ -442,18 +449,21 @@ impl State {
             threads: &threads,
             extra: &extra,
             running: Some(&self.thread),
+            shrink_stack_max: (!self.gc_emergency).then_some(self.max_lua_stack),
         };
         f(&mut self.heap, &roots);
+        // The buffers' values may name objects this step collected: empty
+        // them before keeping them.
+        extra.clear();
+        threads.clear();
+        self.gc_extra_roots = extra;
+        self.gc_thread_roots = threads;
         // Keep the threaded VM's register window (see `run_fast_step`) if the
         // stack already has it: those bytes are counted, so keeping them
         // cannot break a memory limit. An emergency collection gives them
         // back, as `luaD_shrinkstack` would.
-        let min_stack = if !self.gc_emergency && self.thread.stack.len() >= 264 {
-            264
-        } else {
-            0
-        };
-        self.thread.shrink_stack_min(self.max_lua_stack, min_stack);
+        self.thread
+            .shrink_stack_keeping_window(self.max_lua_stack, !self.gc_emergency);
         // The shrink frees part of the running stack.
         self.heap.sync_running_thread(&self.thread);
     }

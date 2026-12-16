@@ -225,6 +225,10 @@ pub(crate) struct GcData {
     /// The bytes marked in the last major collection (`GCmajorminor`),
     /// the base of the generational pacing. Not used in incremental mode.
     pub(crate) major_minor: usize,
+    /// Bytes of fixed objects (`luaC_fix`), which are never marked or swept
+    /// but count toward `GCmarked` at the start of a cycle so `set_pause`
+    /// and `check_major_minor` see the true live heap size.
+    pub(crate) fixed_bytes: usize,
     /// Whether the last minor collection made objects `Old1`
     /// (`firstold1 != NULL`), so the next one must run `markold`.
     pub(crate) has_old1: bool,
@@ -255,6 +259,11 @@ pub(crate) struct GcData {
     /// per arena because the objects live in typed arenas instead of the
     /// reference's `allgc`/`finobj`/`tobefnz` lists.
     pub(crate) sweep: SweepCursor,
+    /// Stack limit for shrinking suspended threads during [`GcState::Atomic`]
+    /// (`traversethread` → `luaD_shrinkstack`), or `None` in an emergency
+    /// collection (`g->gcemergency`). Set from [`Roots::shrink_stack_max`]
+    /// for the duration of [`Heap::atomic`].
+    pub(crate) shrink_stack_max: Option<usize>,
 }
 
 /// The position of an incremental sweep (`sweepgc`).
@@ -284,6 +293,10 @@ pub(crate) struct Roots<'a> {
     /// The running thread, which lives outside the heap while it runs
     /// (see [`Thread`]).
     pub(crate) running: Option<&'a Thread>,
+    /// Stack limit for shrinking suspended threads during the atomic phase
+    /// (`traversethread` → `luaD_shrinkstack`), or `None` in an emergency
+    /// collection (`g->gcemergency`).
+    pub(crate) shrink_stack_max: Option<usize>,
 }
 
 impl Heap {
@@ -386,7 +399,7 @@ impl Heap {
         let gc = &mut self.gc;
         gc.gray = Tracer::new();
         gc.gray_again = Tracer::new();
-        gc.marked = 0;
+        gc.marked = gc.fixed_bytes;
         gc.weak.clear();
         gc.ephemeron.clear();
         gc.all_weak.clear();
@@ -395,8 +408,9 @@ impl Heap {
         self.mark_being_finalized();
     }
 
-    /// Marks the roots and the heap's own names (`markroot`; the names are
-    /// fixed objects in the reference, `luaC_fix`).
+    /// Marks the roots (`markroot`). Fixed strings (`luaC_fix`: `__mode`,
+    /// `__gc`, metamethod names, type names and the memory-error message) are
+    /// always old and never swept, so they need not be marked here.
     fn mark_roots(&mut self, roots: &Roots<'_>) {
         let start = self.gc.gray.gray.len();
         let tracer = &mut self.gc.gray;
@@ -409,9 +423,6 @@ impl Heap {
         }
         if let Some(thread) = roots.running {
             thread.trace(tracer);
-        }
-        for name in [self.gc.mode_name, self.gc.gc_name].into_iter().flatten() {
-            tracer.mark(name);
         }
         // Earlier entries are gray already (from an earlier `mark_roots`).
         self.shade_from(start);
@@ -446,6 +457,7 @@ impl Heap {
         // mode), which must not be traversed again here.
         let gray_again = core::mem::take(&mut self.gc.gray_again);
         self.gc.state = GcState::Atomic;
+        self.gc.shrink_stack_max = roots.shrink_stack_max;
         // Mark the running thread, the registry and the other roots again
         // (the reference re-marks `L`, `l_registry` and the type
         // metatables), then everything gray, then the gray-again objects
@@ -467,6 +479,7 @@ impl Heap {
         self.converge_ephemerons();
         self.clear_by_keys();
         self.clear_by_values(orig_weak, orig_all);
+        self.gc.shrink_stack_max = None;
         // Dead short strings stay in the intern table: once freed, their
         // stale handles match nothing, and `new_string` resurrects one that
         // is found before the sweep frees it. The table is purged when it is
@@ -687,14 +700,34 @@ impl Heap {
                 if self.gc.state == GcState::Propagate || self.age_of(r).is_some_and(Age::is_old) {
                     self.link_gray_again(r);
                 }
-                // In the atomic phase, which traverses every thread, the
-                // dead part of the stack is cleared before the live part is
-                // marked (`traversethread`), so switching threads need not
-                // clear it (#84). Before, `Thread::trace` marks only the
-                // live part.
+                // In the atomic phase, which traverses every thread, shrink
+                // non-running stacks outside emergency collections and clear
+                // the dead part before marking the live part (`traversethread`,
+                // #84, #154). Before, `Thread::trace` marks only the live part.
                 if self.gc.state == GcState::Atomic {
+                    let mut bytes_delta: Option<(usize, usize)> = None;
                     if let Ok(thread) = self.threads.get_mut(h) {
+                        if let Some(max_stack) = self.gc.shrink_stack_max {
+                            // A thread that ran since the previous atomic
+                            // phase keeps its stack this once (see
+                            // `ran_since_gc`).
+                            let ran = core::mem::take(&mut thread.ran_since_gc);
+                            if !ran && thread.stack.len() >= crate::vm::stack::EXTRA_STACK {
+                                let before = HeapObject::extra_bytes(thread);
+                                thread.shrink_stack(max_stack);
+                                let after = HeapObject::extra_bytes(thread);
+                                if before != after {
+                                    bytes_delta = Some((before, after));
+                                }
+                            }
+                        }
                         thread.clear_dead();
+                    }
+                    if let Some((before, after)) = bytes_delta {
+                        self.account_growth(before, after);
+                        if after < before {
+                            self.gc.marked = self.gc.marked.saturating_sub(before - after);
+                        }
                     }
                 }
                 self.trace_object(h, tracer);

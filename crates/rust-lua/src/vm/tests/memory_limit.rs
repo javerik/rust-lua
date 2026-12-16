@@ -488,3 +488,186 @@ fn fast_paths_without_headroom_fall_back_to_the_slow_path() {
         "closures\tfalse\tnot enough memory\n",
     );
 }
+
+/// Recovering from `Status::Memory` in both `pcall_raw` and `finish_pcall_k`
+/// releases the 264-slot register window, reports `not enough memory`, and
+/// updates heap accounting / `collectgarbage("count")` (#144).
+#[test]
+fn memory_error_in_pcall_releases_fast_window_and_updates_count() {
+    // 1. `pcall_raw` path (main thread via `call_function_traced`).
+    let mut state = limited_state(GcMode::Normal, 32 * 1024);
+    let (out, err) = run_on(&mut state, "local x = 1 + 2");
+    assert_eq!((out.as_str(), err), ("", None));
+    assert_eq!(state.thread.stack.len(), 264);
+    let used_before = state.used_memory();
+
+    let (out, err) = run_on(&mut state, r#"return string.rep("a", 10^9)"#);
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        Some((Status::Memory, String::from("not enough memory")))
+    );
+    assert!(
+        state.thread.stack.len() < 264,
+        "pcall_raw did not release the register window on Status::Memory: len={}",
+        state.thread.stack.len()
+    );
+    assert!(
+        state.used_memory() < used_before,
+        "used_memory did not drop after releasing window: before={used_before}, after={}",
+        state.used_memory()
+    );
+    assert_eq!(
+        state.heap.total_bytes(),
+        state.heap.recount_bytes() + crate::heap::HeapObject::extra_bytes(&state.thread),
+    );
+
+    // 2. `finish_pcall_k` path (yield inside `pcall` inside a coroutine) and
+    //    `collectgarbage("count")`.
+    let mut state = limited_state(GcMode::Normal, 64 * 1024);
+    let block = parse(Lexer::new(
+        r#"
+local co = coroutine.create(function()
+    coroutine.yield("warm")
+    local ok, err = pcall(function()
+        coroutine.yield("in-pcall")
+        return string.rep("a", 10^9)
+    end)
+    coroutine.yield("done", ok, err, collectgarbage("count"))
+end)
+local ok1, t1 = coroutine.resume(co)
+assert(ok1 and t1 == "warm")
+collectgarbage()
+local ok2, t2 = coroutine.resume(co)
+assert(ok2 and t2 == "in-pcall")
+local before = collectgarbage("count")
+local ok3, t3, pok, perr, after = coroutine.resume(co)
+assert(ok3 and t3 == "done")
+return co, pok, perr, before, after
+"#
+        .as_bytes(),
+        b"=stdin",
+    ))
+    .unwrap();
+    let proto = compile(&block, b"=stdin").unwrap();
+    let cl = state.load(proto);
+    let res = state
+        .call_function_traced(Value::LuaFunction(cl), &[])
+        .unwrap();
+    let Value::Thread(co_ref) = res[0] else {
+        panic!("expected returned `co` to be a thread, got {:?}", res[0]);
+    };
+    assert!(matches!(res[1], Value::Boolean(false)));
+    let Value::String(err_s) = res[2] else {
+        panic!("expected string error, got {:?}", res[2]);
+    };
+    assert_eq!(
+        state.heap.get(err_s).unwrap().as_bytes(),
+        b"not enough memory"
+    );
+    let (Value::Float(before), Value::Float(after)) = (res[3], res[4]) else {
+        panic!("expected float counts, got {:?}, {:?}", res[3], res[4]);
+    };
+    let co_len = state.heap.get(co_ref).unwrap().stack.len();
+    assert!(
+        co_len < 264,
+        "finish_pcall_k did not release the register window on Status::Memory: len={co_len}"
+    );
+    assert!(
+        after < before,
+        "collectgarbage('count') did not drop after releasing window: before={before}, after={after}, co_len={co_len}"
+    );
+    assert_eq!(
+        state.heap.total_bytes(),
+        state.heap.recount_bytes() + crate::heap::HeapObject::extra_bytes(&state.thread),
+    );
+
+    // 3. A failing `__close` that replaces an ordinary error with
+    //    `Status::Memory` is recognised from the post-`close_protected`
+    //    status and releases the window.
+    let mut state = limited_state(GcMode::Normal, 32 * 1024);
+    let (out, err) = run_on(&mut state, "local x = 1 + 2");
+    assert_eq!((out.as_str(), err), ("", None));
+    assert_eq!(state.thread.stack.len(), 264);
+
+    let (out, err) = run_on(
+        &mut state,
+        r#"
+local x <close> = setmetatable({}, {
+    __close = function() return string.rep("a", 10^9) end
+})
+error("ordinary")
+"#,
+    );
+    assert_eq!(out, "");
+    assert_eq!(
+        err,
+        Some((Status::Memory, String::from("not enough memory")))
+    );
+    assert!(
+        state.thread.stack.len() < 264,
+        "Status::Memory from __close did not release the register window: len={}",
+        state.thread.stack.len()
+    );
+    assert_eq!(
+        state.heap.total_bytes(),
+        state.heap.recount_bytes() + crate::heap::HeapObject::extra_bytes(&state.thread),
+    );
+}
+
+#[test]
+fn coroutine_loops_grow_the_window_only_within_the_limit() {
+    // #118: a loop inside a coroutine grows the coroutine's stack to the
+    // threaded register window (about 4 KiB) at its first backward jump.
+    // The growth is speculative: with too little headroom the loop stays in
+    // the switch interpreter; with enough it is accounted like any growth.
+    let src = r#"local gen = coroutine.wrap(function() local s = 0 for i = 1, 5000 do s = s + i; if i % 1000 == 0 then coroutine.yield(s) end end end)
+local t = {} for _ = 1, 5 do t[#t + 1] = gen() end
+print(table.concat(t, " "))"#;
+    let out = "500500 2001000 4501500 8002000 12502500\n";
+    // With `jit` the loop's cache also takes headroom, so 3 KiB is too
+    // little for the rest of the script there.
+    #[cfg(not(feature = "jit"))]
+    check_all_modes(3 * 1024, src, out);
+    check_all_modes(64 * 1024, src, out);
+}
+
+#[test]
+fn coroutine_create_and_wrap_respect_memory_limit() {
+    // #151: in-place `coroutine.create` and `coroutine.wrap` check headroom
+    // and bail to the general call under memory pressure, so short-lived
+    // coroutines collect and succeed while retained coroutines raise a
+    // catchable `not enough memory`.
+    let short_lived = r#"
+local sum = 0
+for i = 1, 200 do
+  local co = coroutine.create(function(x) return x end)
+  local _, v = coroutine.resume(co, i)
+  local w = coroutine.wrap(function(x) return x end)
+  sum = sum + v + w(i)
+end
+print(sum)
+"#;
+    check_all_modes(64 * 1024, short_lived, "40200\n");
+
+    let retained = r#"
+local ok1, err1 = pcall(function()
+  local t = {}
+  for i = 1, 5000 do
+    t[i] = coroutine.create(function() end)
+  end
+end)
+local ok2, err2 = pcall(function()
+  local t = {}
+  for i = 1, 5000 do
+    t[i] = coroutine.wrap(function() end)
+  end
+end)
+print(ok1, err1, ok2, err2)
+"#;
+    check_all_modes(
+        64 * 1024,
+        retained,
+        "false\tnot enough memory\tfalse\tnot enough memory\n",
+    );
+}

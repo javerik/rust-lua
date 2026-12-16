@@ -46,12 +46,39 @@ pub(crate) struct ProtoData {
     /// The compiled prototype. Its `protos` are empty: the nested
     /// prototypes are loaded into [`protos`](Self::protos).
     pub(crate) proto: Proto,
+    /// Per-prototype hotness counters and cached loop kernels (opt-in `jit`
+    /// loop tier). Holds no GC handles or [`Value`]s, so [`LuaProto::trace`]
+    /// needs no extra marking; any heap-allocated cache buffers are counted in
+    /// [`heap_bytes`](Self::heap_bytes).
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    pub(crate) hotloops: crate::vm::hotloop::ProtoLoopCache,
 }
 
 impl ProtoData {
+    /// Creates a [`ProtoData`] with an empty hot-loop cache when `jit` is enabled.
+    pub(crate) fn new(
+        proto: Proto,
+        constants: Box<[Value]>,
+        const_hashes: Box<[ConstHash]>,
+        protos: Box<[Gc<LuaProto>]>,
+    ) -> Self {
+        Self {
+            constants,
+            const_hashes,
+            protos,
+            proto,
+            #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+            hotloops: crate::vm::hotloop::ProtoLoopCache::new(),
+        }
+    }
+
     /// Bytes owned outside the heap slot, for the heap's accounting.
     pub(crate) fn heap_bytes(&self) -> usize {
         let p = &self.proto;
+        #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+        let hotloop_bytes = self.hotloops.heap_bytes();
+        #[cfg(not(all(feature = "jit", not(feature = "opcode-stats"))))]
+        let hotloop_bytes = 0;
         size_of::<Self>()
             + p.code.capacity() * size_of::<u32>()
             + p.lineinfo.capacity()
@@ -61,6 +88,7 @@ impl ProtoData {
             + self.constants.len() * size_of::<Value>()
             + self.const_hashes.len() * size_of::<ConstHash>()
             + self.protos.len() * size_of::<Gc<LuaProto>>()
+            + hotloop_bytes
     }
 }
 
@@ -318,6 +346,63 @@ impl From<Box<[Value]>> for RustUpvals {
     }
 }
 
+/// A built-in Rust function that `OP_CALL` may run in place, without leaving
+/// the fast interpreter or pushing a call frame (#149, LuaJIT's fast
+/// functions): only for leaf functions that do not allocate, call Lua or
+/// yield, and only in their common case; anything else takes the general
+/// call, which reports errors as before. `pcall` and `xpcall` are the
+/// exception: the threaded interpreter pushes their frames itself (#159).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum FastFn {
+    /// An ordinary Rust function.
+    None,
+    /// `type`.
+    Type,
+    /// `rawequal`.
+    RawEqual,
+    /// `rawlen`.
+    RawLen,
+    /// `rawget`.
+    RawGet,
+    /// `setmetatable` on a table without a metatable.
+    SetMetatable,
+    /// `pcall` of a Lua function, which the threaded interpreter runs as
+    /// frames of its own (#159): not a leaf, so `call_fast` leaves it to
+    /// the general call.
+    PCall,
+    /// `xpcall` of a Lua function (#159), like [`PCall`](Self::PCall).
+    XPCall,
+    /// `coroutine.yield` inside a coroutine, which the threaded interpreter
+    /// raises itself (#161): not a leaf, so `call_fast` leaves it to the
+    /// general call.
+    #[cfg(feature = "lib-coroutine")]
+    Yield,
+    /// `coroutine.resume` (`luaB_coresume`, #162): bails from `op_call` to
+    /// `FastExit::RustCall`, where `execute_from` takes the flat switch path.
+    #[cfg(feature = "lib-coroutine")]
+    CoResume,
+    /// `coroutine.create` (`luaB_cocreate`, #151): allocates a thread in
+    /// place when no collector step is due and the memory limit has room.
+    #[cfg(feature = "lib-coroutine")]
+    CoCreate,
+    /// `coroutine.wrap` (`luaB_cowrap`, #151): allocates a thread and its
+    /// wrapper closure in place under the same conditions as [`CoCreate`](Self::CoCreate).
+    #[cfg(feature = "lib-coroutine")]
+    CoWrap,
+    /// `math.sqrt`.
+    #[cfg(feature = "lib-math")]
+    Sqrt,
+    /// `math.abs`.
+    #[cfg(feature = "lib-math")]
+    Abs,
+    /// `math.floor`.
+    #[cfg(feature = "lib-math")]
+    Floor,
+    /// `math.ceil`.
+    #[cfg(feature = "lib-math")]
+    Ceil,
+}
+
 /// A function implemented in Rust, with upvalues (`CClosure`; a function
 /// without upvalues plays the role of a light C function).
 pub(crate) struct RustFunction {
@@ -502,6 +587,24 @@ pub(crate) mod cist {
     /// function the hook calls is named `hook '?'`, and `debug.getinfo`'s
     /// `r` option reports the transferred values.
     pub(crate) const HOOKED: u16 = 1 << 11;
+    /// A Lua frame running a metamethod for the Lua frame below it, pushed
+    /// by the threaded interpreter instead of a nested `State::call` (#150).
+    /// Its return completes the caller's interrupted instruction
+    /// (`luaV_finishOp`). Its push counts in the thread's `n_ccalls`, as
+    /// `luaT_callTMres`'s `luaD_call` does, so its return uncounts it unless
+    /// it survived a yield (`ThreadInner::tm_floor`). Only Lua frames have
+    /// it, so it shares its bit with [`RECST_MASK`], which only Rust frames
+    /// use.
+    pub(crate) const TMRES: u16 = 1 << 12;
+    /// A Lua frame that a protected call runs, pushed by the threaded
+    /// interpreter with the Rust frame of `pcall` or `xpcall` below it
+    /// instead of through `State::pcall_k` (#159). Its return finishes the
+    /// protected call (`finishpcall`), and an error inside it is recovered
+    /// there by `State::execute_from`. The `pcall` frame's otherwise unused
+    /// `savedpc`, `nextraargs` and `nres` hold the `n_ccalls`, `nny` and
+    /// `errfunc` to restore. Like [`TMRES`], only Lua frames have it, so it
+    /// shares its bit with [`RECST_MASK`].
+    pub(crate) const PCALLED: u16 = 1 << 13;
     /// Shift of the recovered error status (`CIST_RECST`).
     pub(crate) const RECST_SHIFT: u16 = 12;
     /// Mask of the recovered error status (`CIST_RECST`).
@@ -721,6 +824,12 @@ pub(crate) struct ThreadInner {
     /// A resumed coroutine continues the count of the thread that resumed
     /// it.
     pub(crate) n_ccalls: u32,
+    /// Metamethod frames ([`cist::TMRES`]) below this frame index survived
+    /// a yield, so their return does not uncount them from `n_ccalls` (#150):
+    /// a resume restarts the count from its resumer's, as Lua 5.5.1 does,
+    /// and sets it to the frame count; pushing such a frame below it lowers
+    /// it, since every frame above was popped by then.
+    pub(crate) tm_floor: usize,
     /// Nested calls that do not allow a yield (the high half of `nCcalls`,
     /// `incnny`): calls of Rust functions without a continuation and
     /// message handlers. The main thread starts with 1, because it can
@@ -736,6 +845,26 @@ pub(crate) struct ThreadInner {
     pub(crate) hooks: HookState,
     /// Total bytes owned by this thread's buffers outside its arena slot.
     pub(crate) extra_bytes: usize,
+    /// Backward jumps the switch interpreter took while the stack was
+    /// smaller than the threaded register window (#118). From
+    /// `WINDOW_AFTER_BACKJUMPS` on, the next one grows the window. The
+    /// `opcode-stats` build has no threaded interpreter.
+    #[cfg(not(feature = "opcode-stats"))]
+    pub(crate) slow_backjumps: u32,
+    /// The running frame of a coroutine that the threaded interpreter
+    /// suspended in `coroutine.yield` (#161), for its next resume to start
+    /// from without loading the frame again. Every resume takes it, and
+    /// resetting or recycling the thread drops it.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    pub(crate) parked: Option<crate::vm::Frame>,
+    /// Set when the thread stops running (its arena slot gets it back), and
+    /// cleared by the collector's atomic traversal, which shrinks the stack
+    /// only of a thread that did not run since the previous one (#154). A
+    /// thread in active use, such as the resumer of the running coroutine or
+    /// a generator, would otherwise grow its threaded register window back
+    /// after every collection, and that allocation brought the next one
+    /// forward.
+    pub(crate) ran_since_gc: bool,
 }
 
 /// A Lua thread (`lua_State`), boxed so switching between the running thread
@@ -915,12 +1044,12 @@ impl LuaFunction {
     /// A closure of an empty prototype without upvalues, for tests of the
     /// heap.
     pub(crate) fn alloc_for_tests(heap: &mut crate::heap::Heap) -> Gc<LuaFunction> {
-        let data = Rc::new(ProtoData {
-            proto: Proto::new(Some(Rc::from(&b"=test"[..]))),
-            constants: Box::new([]),
-            const_hashes: Box::new([]),
-            protos: Box::new([]),
-        });
+        let data = Rc::new(ProtoData::new(
+            Proto::new(Some(Rc::from(&b"=test"[..]))),
+            Box::new([]),
+            Box::new([]),
+            Box::new([]),
+        ));
         let proto = heap.alloc(LuaProto { data: data.clone() });
         heap.alloc(LuaFunction {
             proto,

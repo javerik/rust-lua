@@ -76,8 +76,12 @@ mod dblib;
 mod debug;
 mod error;
 mod execute;
+#[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+pub(crate) use execute::Frame;
 mod gc;
 mod hook;
+#[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+pub(crate) mod hotloop;
 #[cfg(feature = "std")]
 mod iolib;
 mod lauxlib;
@@ -478,15 +482,9 @@ impl RustRoots {
         }
     }
 
-    /// The live root values, for a collection.
-    pub(crate) fn values(&self) -> Vec<Value> {
-        self.inner
-            .borrow()
-            .slots
-            .iter()
-            .flatten()
-            .copied()
-            .collect()
+    /// Appends the live root values to `out`, for a collection.
+    pub(crate) fn extend_values(&self, out: &mut Vec<Value>) {
+        out.extend(self.inner.borrow().slots.iter().flatten().copied());
     }
 
     /// Whether two registries are the same one, that is, whether two handles
@@ -494,6 +492,28 @@ impl RustRoots {
     pub(crate) fn same(&self, other: &RustRoots) -> bool {
         Rc::ptr_eq(&self.inner, &other.inner)
     }
+}
+
+/// Slots of [`FastFns::slots`].
+pub(crate) const FAST_FN_SLOTS: usize = 128;
+
+/// What the interpreters need to run built-ins in place (#149).
+#[derive(Debug)]
+pub(crate) struct FastFns {
+    /// The interned type names, `TYPE_NAMES` in order (`type`).
+    pub(crate) type_names: [Gc<LuaString>; 8],
+    /// The built-ins `OP_CALL` may run in place, at their arena index: a
+    /// bounds check and a handle compare find them without reading the
+    /// heap, and a collected function's handle no longer matches. The
+    /// standard libraries make their functions first, so the built-ins'
+    /// indices are small; one past the end takes the general call.
+    pub(crate) slots: [Option<(Gc<RustFunction>, crate::value::FastFn)>; FAST_FN_SLOTS],
+    /// The metamethod names and their hashes, as [`State::tm_names`] and
+    /// [`State::tm_hashes`], for metamethods the threaded interpreter calls
+    /// itself (#150).
+    pub(crate) tm: [(Gc<LuaString>, u32); TM_N],
+    /// [`State::max_c_calls`], for the same calls.
+    pub(crate) max_c_calls: u32,
 }
 
 /// A Lua state: the global state (`global_State`) and the running thread
@@ -509,6 +529,9 @@ pub(crate) struct State {
     /// The metamethod names (`tmname`, `luaT_init`), in [`TagMethod`]
     /// order. They are roots, so they are never collected.
     pub(crate) tm_names: [Gc<LuaString>; TM_N],
+    /// The basic type names and the built-ins `OP_CALL` may run in place
+    /// (#149).
+    pub(crate) fast_fns: FastFns,
     /// Precomputed short-string hashes for [`tm_names`](Self::tm_names).
     pub(crate) tm_hashes: [u32; TM_N],
     /// Preallocated `not enough memory` string (`memerrmsg` of
@@ -565,9 +588,23 @@ pub(crate) struct State {
     /// are roots, and each gets the control back when the thread it
     /// resumed yields or ends.
     pub(crate) resumers: Vec<Gc<Thread>>,
+    /// Resume boundaries for coroutines entered flat inside `State::execute_from`
+    /// (#162), parallel to the flat tail of [`resumers`](Self::resumers). Each
+    /// `execute_protected` run owns entries from its `resume_base` up.
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    pub(crate) flat_resumes: Vec<execute::FlatResume>,
     /// Values that Rust code keeps alive outside any Lua stack (roots of
     /// the collector), for the embedding API (#9).
     pub(crate) rust_roots: RustRoots,
+    /// The extra root values of the last collector step (`State::with_roots`),
+    /// kept so that a step does not allocate them again.
+    pub(crate) gc_extra_roots: Vec<Value>,
+    /// The thread roots of the last collector step, kept for the same reason.
+    pub(crate) gc_thread_roots: Vec<Gc<Thread>>,
     /// Set by the embedding API's interrupt handle, from any thread: the
     /// running Lua code fails with `interrupted!` at its next hook check
     /// (`hook.rs`).
@@ -586,6 +623,22 @@ pub(crate) struct State {
     /// Reusable prototype cache for [`State::execute`], shared across
     /// coroutine resumes and re-entries and cleared on garbage collection.
     pub(crate) proto_cache: Box<[Option<execute::CachedProto>; execute::PROTO_CACHE_SIZE]>,
+    /// Direct-mapped closure cache for the fast interpreter (#148), cleared on
+    /// garbage collection and whenever `debug.upvaluejoin` mutates upvalues.
+    #[cfg(not(feature = "opcode-stats"))]
+    pub(crate) closure_cache: Box<[Option<execute::CachedClosure>; execute::CLOSURE_CACHE_SIZE]>,
+    /// One bit per populated [`Self::closure_cache`] slot, so clearing the
+    /// cache at a collector step visits only those slots.
+    #[cfg(not(feature = "opcode-stats"))]
+    pub(crate) closure_cache_filled: u128,
+    /// One bit per populated [`Self::proto_cache`] slot, for the same reason.
+    pub(crate) proto_cache_filled: u64,
+    /// Per `closure_cache` slot, the last Lua function that
+    /// `State::call_lua_fresh` found outside the cache: its second miss caches
+    /// it (#116). Only compared, so it keeps nothing alive; a collected
+    /// function's handle never matches a new one.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    pub(crate) fresh_miss: Box<[Option<Gc<LuaFunction>>; execute::CLOSURE_CACHE_SIZE]>,
     /// Collect at every safe point, to find missing roots.
     #[cfg(test)]
     pub(crate) gc_stress: bool,
@@ -622,9 +675,19 @@ impl State {
         let registry = heap.alloc(Table::with_capacity(RIDX_MAINTHREAD as usize, 0));
         let globals = heap.alloc(Table::new());
         let main_thread = heap.alloc(Thread::default());
-        let tm_names = TagMethod::ALL.map(|tm| heap.new_string(tm_name(tm).as_bytes()));
+        let tm_names = TagMethod::ALL.map(|tm| {
+            let s = heap.new_string(tm_name(tm).as_bytes());
+            heap.fix_string(s);
+            s
+        });
         let tm_hashes = tm_names.map(|s| heap.get(s).map_or(0, LuaString::hash));
+        let type_names = crate::value::TYPE_NAMES.map(|name| {
+            let s = heap.new_string(name.as_bytes());
+            heap.fix_string(s);
+            s
+        });
         let mem_err_msg = heap.new_string(b"not enough memory");
+        heap.fix_string(mem_err_msg);
         let mut thread = Thread::with_base_frame();
         // The main thread can never yield (`incnny` in `lua_newstate`).
         thread.nny = 1;
@@ -635,6 +698,12 @@ impl State {
             globals,
             tm_names,
             tm_hashes,
+            fast_fns: FastFns {
+                type_names,
+                slots: [None; FAST_FN_SLOTS],
+                tm: core::array::from_fn(|i| (tm_names[i], tm_hashes[i])),
+                max_c_calls: LUAI_MAXCCALLS,
+            },
             mem_err_msg,
             type_metatables: [None; 9],
             userdata_metatables: BTreeMap::new(),
@@ -654,7 +723,15 @@ impl State {
             thread_ref: main_thread,
             main_thread,
             resumers: Vec::new(),
+            #[cfg(all(
+                not(debug_assertions),
+                not(feature = "opcode-stats"),
+                feature = "lib-coroutine"
+            ))]
+            flat_resumes: Vec::new(),
             rust_roots: RustRoots::default(),
+            gc_extra_roots: Vec::new(),
+            gc_thread_roots: Vec::new(),
             interrupt: Arc::default(),
             debug_input: Input::default(),
             #[cfg(feature = "std")]
@@ -662,6 +739,13 @@ impl State {
             #[cfg(feature = "opcode-stats")]
             opcode_stats: OpcodeStats::default(),
             proto_cache: Box::new([const { None }; execute::PROTO_CACHE_SIZE]),
+            #[cfg(not(feature = "opcode-stats"))]
+            closure_cache: Box::new([const { None }; execute::CLOSURE_CACHE_SIZE]),
+            #[cfg(not(feature = "opcode-stats"))]
+            closure_cache_filled: 0,
+            proto_cache_filled: 0,
+            #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+            fresh_miss: Box::new([None; execute::CLOSURE_CACHE_SIZE]),
             #[cfg(test)]
             gc_stress: false,
             #[cfg(test)]
@@ -740,12 +824,36 @@ impl State {
 
     /// Sets the global `name` to a Rust function.
     pub(crate) fn register(&mut self, name: &str, func: RustFn) {
+        self.register_fast(name, func, crate::value::FastFn::None);
+    }
+
+    /// Like [`register`](Self::register), for a built-in that `OP_CALL` may
+    /// run in place (`fast`, #149).
+    pub(crate) fn register_fast(&mut self, name: &str, func: RustFn, fast: crate::value::FastFn) {
         let f = self.heap.alloc(RustFunction::new(func));
+        self.mark_fast(Value::RustFunction(f), fast);
         let key = Value::String(self.heap.new_string(name.as_bytes()));
         // A string key and a live table: this cannot fail.
         let _ = self
             .heap
             .table_set(self.globals, key, Value::RustFunction(f));
+    }
+
+    /// Sets the limit of nested Rust calls ([`State::max_c_calls`]).
+    pub(crate) fn set_max_c_calls(&mut self, limit: u32) {
+        self.max_c_calls = limit;
+        self.fast_fns.max_c_calls = limit;
+    }
+
+    /// Lets `OP_CALL` run the built-in `f` in place as `fast` (#149). An
+    /// arena index past [`FAST_FN_SLOTS`] leaves `f` to the general call,
+    /// which behaves the same.
+    pub(crate) fn mark_fast(&mut self, f: Value, fast: crate::value::FastFn) {
+        if let (Value::RustFunction(h), false) = (f, fast == crate::value::FastFn::None) {
+            if let Some(slot) = self.fast_fns.slots.get_mut(h.index() as usize) {
+                *slot = Some((h, fast));
+            }
+        }
     }
 
     /// The metamethod name of `event` (`G(L)->tmname[event]`).
@@ -859,12 +967,12 @@ impl State {
                 }
             }
         }
-        let data = Rc::new(ProtoData {
+        let data = Rc::new(ProtoData::new(
             proto,
-            constants: constants.into_boxed_slice(),
-            const_hashes: const_hashes.into_boxed_slice(),
+            constants.into_boxed_slice(),
+            const_hashes.into_boxed_slice(),
             protos,
-        });
+        ));
         let p = self.heap.alloc(LuaProto { data: data.clone() });
         (p, data)
     }

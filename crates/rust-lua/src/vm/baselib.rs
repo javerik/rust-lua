@@ -13,7 +13,7 @@ use super::debug::as_number;
 use super::{LuaError, State};
 use crate::heap::{Gc, GcRef};
 use crate::number::{Number, is_space, str_to_number};
-use crate::value::{Continuation, KStatus, LuaFunction, RustFn, Value};
+use crate::value::{Continuation, FastFn, KStatus, LuaFunction, RustFn, Value};
 
 /// The functions of the library (`base_funcs`), in the reference order.
 const FUNCS: [(&str, RustFn); 22] = [
@@ -45,7 +45,18 @@ const FUNCS: [(&str, RustFn); 22] = [
 /// `_G` and `_VERSION`, and `package.loaded._G`.
 pub(super) fn open(state: &mut State) {
     for &(name, func) in &FUNCS {
-        state.register(name, func);
+        // The built-ins `OP_CALL` may run in place (#149).
+        let fast = match name {
+            "type" => FastFn::Type,
+            "rawequal" => FastFn::RawEqual,
+            "rawlen" => FastFn::RawLen,
+            "rawget" => FastFn::RawGet,
+            "setmetatable" => FastFn::SetMetatable,
+            "pcall" => FastFn::PCall,
+            "xpcall" => FastFn::XPCall,
+            _ => FastFn::None,
+        };
+        state.register_fast(name, func, fast);
     }
     // The reference pushes the same light C function as the iterator on
     // every call, so `ipairs{} == ipairs{}` holds. Rust functions are heap
@@ -54,6 +65,18 @@ pub(super) fn open(state: &mut State) {
     let aux = state.new_rust_function(ipairs_aux, Vec::new());
     let ipairs_fn = state.new_rust_function(ipairs, alloc::vec![aux]);
     let _ = state.set_global("ipairs", ipairs_fn);
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    {
+        let next_h = match state.raw_get_str(state.globals, "next") {
+            Ok(Value::RustFunction(h)) => Some(h),
+            _ => None,
+        };
+        let aux_h = match aux {
+            Value::RustFunction(h) => Some(h),
+            _ => None,
+        };
+        state.heap.set_base_iterators(next_h, aux_h);
+    }
     let globals = Value::Table(state.globals);
     // A string key and a live table: these cannot fail.
     let _ = state.set_global("_G", globals);
@@ -630,8 +653,8 @@ fn type_(state: &mut State) -> Result<usize, LuaError> {
     if state.arg_missing(1) {
         return Err(state.arg_error(1, b"value expected"));
     }
-    let name = state.arg(1).type_name();
-    let value = state.string_value(name.as_bytes());
+    // The names are made once per state (`luaT_typenames_`).
+    let value = Value::String(state.fast_fns.type_names[state.arg(1).type_index()]);
     state.push(value)?;
     Ok(1)
 }

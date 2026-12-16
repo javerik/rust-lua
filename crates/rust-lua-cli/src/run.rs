@@ -1,12 +1,15 @@
 //! The standalone interpreter: the port of `lua.c`.
 //!
-//! [`main`] follows `main` and `pmain`: it parses the options
-//! ([`crate::args`]), opens the libraries, builds the `arg` table, runs
-//! `LUA_INIT`, the `-e`/`-l` arguments and the script, and enters the REPL
-//! ([`crate::repl`]). Chunks are run through [`Function::call_main`], which
-//! reproduces `docall`: a protected call with the `msghandler` traceback,
-//! from a `pmain`-like `[C]` frame, so `rust-lua` prints the tracebacks of
+//! [`main`] follows `main` and `pmain`: it parses the options ([`crate::args`]), opens the
+//! libraries, builds the `arg` table, runs `LUA_INIT`, the `-e`/`-l` arguments and the
+//! script ([`Startup`]), and enters the REPL ([`crate::repl`]). Chunks are run through
+//! [`Function::call_main`], which reproduces `docall`: a protected call with the `msghandler`
+//! traceback, from a `pmain`-like `[C]` frame, so `rust-lua` prints the tracebacks of
 //! `lua5.5` byte for byte.
+//!
+//! `--tui` as the first argument, which `lua.c` does not have, opens the full-screen interface
+//! instead ([`crate::tui`]). It is removed before the options are parsed, so the rest of the
+//! command line means what it means to `lua.c`.
 
 use std::io::{IsTerminal, Read};
 use std::process::ExitCode;
@@ -18,11 +21,14 @@ use rust_lua::{Error, FromLuaMulti, Function, IntoLuaMulti, Lua, StdLib, Value};
 use crate::args::{self, HAS_EXEC, HAS_I, HAS_NOENV, HAS_V, Options};
 use crate::{memlimit, repl};
 
+/// The option that selects the full-screen interface, only as `argv[1]`.
+const TUI_FLAG: &str = "--tui";
+
 /// The version line printed by `-v` and by the interactive mode
 /// (`print_version`): the crate version, the Lua release it follows and
-/// the reference's copyright, `rust-lua 2.0.2 (Lua 5.5.1)  Copyright (C)
+/// the reference's copyright, `rust-lua 2.1.0 (Lua 5.5.1)  Copyright (C)
 /// 1994-2026 Lua.org, PUC-Rio`.
-fn version_line() -> String {
+pub fn version_line() -> String {
     let notice = rust_lua::LUA_COPYRIGHT
         .strip_prefix(rust_lua::LUA_RELEASE)
         .unwrap_or(rust_lua::LUA_COPYRIGHT);
@@ -50,49 +56,26 @@ pub fn main() -> ExitCode {
 
 /// Runs the interpreter with `argv`, the program name first (`pmain`).
 pub fn run(argv: &[String]) -> ExitCode {
-    let progname = argv.first().map_or("lua", String::as_str);
-    let options = args::collect(argv);
-    if options.flags & args::HAS_ERROR != 0 {
-        args::print_usage(progname, &argv[options.script]);
-        return ExitCode::FAILURE;
+    if argv.get(1).is_some_and(|argument| argument == TUI_FLAG) {
+        return run_tui(argv);
     }
-
-    let mut lua = match memlimit::empty_state() {
+    let progname = progname(argv);
+    let options = match collect_args(progname, argv) {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
+    let mut lua = match new_state(progname) {
         Ok(lua) => lua,
-        Err(message) => {
-            eprintln!("{progname}: {message}");
-            return ExitCode::FAILURE;
-        }
+        Err(code) => return code,
     };
     if options.flags & HAS_V != 0 {
         println!("{}", version_line());
     }
-    if options.flags & HAS_NOENV != 0 {
-        lua.set_no_environment();
-    }
-    lua.open_libs(StdLib::ALL);
-    create_arg_table(&mut lua, argv, options.script);
-    // `LUA_GCRESTART` and `LUA_GCGEN`: the standalone interpreter collects
-    // generational by default.
-    let _ = lua.exec("collectgarbage('restart'); collectgarbage('generational')");
     let interrupts = Interrupts::install(&lua);
-
-    if options.flags & HAS_NOENV == 0 {
-        if let Err(error) = run_init(&mut lua, &interrupts) {
-            report(Some(progname), &error);
-            return finish(lua, ExitCode::FAILURE);
-        }
-    }
-    let limit = opt_limit(options, argv.len());
-    if let Err(error) = run_args(&mut lua, &interrupts, argv, limit) {
-        report(Some(progname), &error);
+    let startup = Startup { argv, options };
+    if let Err(error) = startup.run(&mut lua, &interrupts) {
+        report(progname, &error);
         return finish(lua, ExitCode::FAILURE);
-    }
-    if options.script > 0 {
-        if let Err(error) = handle_script(&mut lua, &interrupts, argv, options.script) {
-            report(Some(progname), &error);
-            return finish(lua, ExitCode::FAILURE);
-        }
     }
     let readline = readline_library(options);
     if options.flags & HAS_I != 0 {
@@ -102,11 +85,115 @@ pub fn run(argv: &[String]) -> ExitCode {
             println!("{}", version_line());
             repl::run(&mut lua, &interrupts, readline.as_deref());
         } else if let Err(error) = handle_stdin(&mut lua, &interrupts) {
-            report(Some(progname), &error);
+            report(progname, &error);
             return finish(lua, ExitCode::FAILURE);
         }
     }
     finish(lua, ExitCode::SUCCESS)
+}
+
+/// The program name for messages: `argv[0]`, or `lua` without one.
+fn progname(argv: &[String]) -> &str {
+    argv.first().map_or("lua", String::as_str)
+}
+
+/// Parses the options (`collectargs`); a bad one prints the usage and gives the exit code.
+fn collect_args(progname: &str, argv: &[String]) -> Result<Options, ExitCode> {
+    let options = args::collect(argv);
+    if options.flags & args::HAS_ERROR != 0 {
+        args::print_usage(progname, &argv[options.script]);
+        return Err(ExitCode::FAILURE);
+    }
+    Ok(options)
+}
+
+/// The interpreter's state, still without libraries; a bad `RUST_LUA_MEMORY_LIMIT` is
+/// reported and gives the exit code.
+fn new_state(progname: &str) -> Result<Lua, ExitCode> {
+    memlimit::empty_state().map_err(|message| {
+        eprintln!("{progname}: {message}");
+        ExitCode::FAILURE
+    })
+}
+
+/// `rust-lua --tui [options] [script [args]]`: the options and the script as for `lua.c`,
+/// run inside the full-screen interface, which then stays interactive. It needs a terminal
+/// on standard input and output.
+#[cfg(feature = "tui")]
+fn run_tui(argv: &[String]) -> ExitCode {
+    let progname = progname(argv);
+    let argv: Vec<String> = argv[..1].iter().chain(&argv[2..]).cloned().collect();
+    let options = match collect_args(progname, &argv) {
+        Ok(options) => options,
+        Err(code) => return code,
+    };
+    if !(std::io::stdin().is_terminal() && std::io::stdout().is_terminal()) {
+        eprintln!("{progname}: {TUI_FLAG} needs a terminal");
+        return ExitCode::FAILURE;
+    }
+    let mut lua = match new_state(progname) {
+        Ok(lua) => lua,
+        Err(code) => return code,
+    };
+    let interrupts = Interrupts::install(&lua);
+    let startup = Startup {
+        argv: &argv,
+        options,
+    };
+    let code = crate::tui::run(&mut lua, &interrupts, &startup);
+    finish(lua, code)
+}
+
+/// `--tui` in a binary built without the `tui` feature: the usage error `lua.c` gives for
+/// an unknown option, and why.
+#[cfg(not(feature = "tui"))]
+fn run_tui(argv: &[String]) -> ExitCode {
+    let progname = progname(argv);
+    args::print_usage(progname, TUI_FLAG);
+    eprintln!("{progname}: built without TUI support (the 'tui' feature)");
+    ExitCode::FAILURE
+}
+
+/// What `pmain` does between creating the state and the interactive mode: open the
+/// libraries and run `LUA_INIT`, the `-e`/`-l`/`-W` arguments and the script. A front end
+/// runs it once it can show what those chunks print.
+pub struct Startup<'a> {
+    argv: &'a [String],
+    options: Options,
+}
+
+impl Startup<'_> {
+    /// The program name, for messages such as [`message`]'s.
+    #[cfg(feature = "tui")]
+    pub fn progname(&self) -> &str {
+        progname(self.argv)
+    }
+
+    /// Opens the standard libraries (with `-E`, ignoring the environment), creates `arg`,
+    /// switches the collector to generational mode, and runs `LUA_INIT` (unless `-E`), then
+    /// `-e`, `-l` and `-W` in order, then the script, as `pmain` does.
+    ///
+    /// It stops at the first error and returns it: the plain interpreter reports it and
+    /// exits, the full-screen one shows it and stays interactive.
+    pub fn run(&self, lua: &mut Lua, interrupts: &Interrupts) -> Result<(), Error> {
+        let (argv, options) = (self.argv, self.options);
+        if options.flags & HAS_NOENV != 0 {
+            lua.set_no_environment();
+        }
+        lua.open_libs(StdLib::ALL);
+        create_arg_table(lua, argv, options.script);
+        // `LUA_GCRESTART` and `LUA_GCGEN`: the standalone interpreter collects
+        // generational by default.
+        let _ = lua.exec("collectgarbage('restart'); collectgarbage('generational')");
+        if options.flags & HAS_NOENV == 0 {
+            run_init(lua, interrupts)?;
+        }
+        run_args(lua, interrupts, argv, opt_limit(options, argv.len()))?;
+        if options.script > 0 {
+            handle_script(lua, interrupts, argv, options.script)?;
+        }
+        Ok(())
+    }
 }
 
 /// Closes the state (`lua_close`) and returns `code`. With the
@@ -119,13 +206,15 @@ fn finish(lua: Lua, code: ExitCode) -> ExitCode {
     code
 }
 
-/// Prints an error like `report`/`l_message`: with the program name in
-/// front, except in the REPL, where `progname` is `None`.
-pub fn report(progname: Option<&str>, error: &Error) {
-    match progname {
-        Some(progname) => eprintln!("{progname}: {error}"),
-        None => eprintln!("{error}"),
-    }
+/// Prints an error of the interpreter's startup on standard error (`report`).
+fn report(progname: &str, error: &Error) {
+    eprintln!("{}", message(progname, error));
+}
+
+/// The text `report` prints for an error outside the REPL: `l_message` puts the program name
+/// in front. (The REPL prints errors without it.)
+pub fn message(progname: &str, error: &Error) -> String {
+    format!("{progname}: {error}")
 }
 
 /// `createargtable`: `arg[0]` is the script name (`argv[script]`), the

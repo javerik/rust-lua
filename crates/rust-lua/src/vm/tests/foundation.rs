@@ -503,6 +503,94 @@ print(n)"#,
     );
 }
 
+/// Numeric `for` entries (`OP_FORPREP`): skipped loops, single-iteration
+/// loops, negative steps, `math.maxinteger`/`math.mininteger` bounds, and
+/// float/zero-step/error cases that bail to `State::op_forprep` (#145).
+#[test]
+fn numeric_for_entries() {
+    check(
+        r#"local max, min = 9223372036854775807, -9223372036854775807 - 1
+local res = ""
+local function add(v) res = res .. tostring(v) .. "," end
+
+-- Skipped integer loops
+for i = 5, 4 do add("bad1") end
+for i = 1, 0, 2 do add("bad2") end
+for i = 1, 2, -1 do add("bad3") end
+for i = -5, -4, -2 do add("bad4") end
+for i = max, max - 1 do add("bad5") end
+for i = min, min + 1, -1 do add("bad6") end
+for i = max, min, 1 do add("bad7") end
+for i = min, max, -1 do add("bad8") end
+add("skip")
+
+-- One-iteration integer loops
+for i = 7, 7 do add(i) end
+for i = 1, 2, 5 do add(i) end
+for i = 7, 7, -1 do add(i) end
+for i = 2, 1, -5 do add(i) end
+for i = max, max, 1 do add(i) end
+for i = min, min, -1 do add(i) end
+for i = max, max, max do add(i) end
+for i = min, min, min do add(i) end
+
+-- Negative step and bounds
+for i = 10, 1, -3 do add(i) end
+for i = max, min, min do add(i) end
+for i = max, min, -max do add(i) end
+for i = min + 3, min, -2 do add(i) end
+
+-- Positive step bounds and full-range u64::MAX count
+for i = min, max, max do add(i) end
+for i = max - 3, max, 2 do add(i) end
+for i = min, max, 1 do add(i); if i >= min + 2 then break end end
+for i = max, min, -1 do add(i); if i <= max - 2 then break end end
+
+-- Nested with skip and 1-iter
+local s = 0
+for i = 1, 5 do
+  for j = i + 1, 5 do
+    s = s + i * 10 + j
+  end
+end
+add(s)
+
+-- Float and forlimit bail cases after integer loops
+for i = 1, 3.9, 1 do add(i) end
+for i = 3, 1.1, -1 do add(i) end
+for i = 1, 0/0, 1 do add("nan") end
+for i = 1.0, 2.0, 0.5 do add(i) end
+
+print(res)"#,
+        "skip,7,1,7,2,9223372036854775807,-9223372036854775808,9223372036854775807,-9223372036854775808,10,7,4,1,9223372036854775807,-1,9223372036854775807,0,-9223372036854775807,-9223372036854775805,-9223372036854775807,-9223372036854775808,-1,9223372036854775806,9223372036854775804,9223372036854775806,-9223372036854775808,-9223372036854775807,-9223372036854775806,9223372036854775807,9223372036854775806,9223372036854775805,240,1,2,3,3,2,1.0,1.5,2.0,\n",
+    );
+    check_err(
+        r#"local s = 0 for i = 1, 3 do s = s + i end for i = 1, 5, 0 do end"#,
+        "",
+        "stdin:1: 'for' step is zero",
+    );
+    check_err(
+        r#"local s = 0 for i = 1, 3 do s = s + i end for i = 1.0, 5, 0.0 do end"#,
+        "",
+        "stdin:1: 'for' step is zero",
+    );
+    check_err(
+        r#"local s = 0 for i = 1, 3 do s = s + i end for i = 1, "bad", 1 do end"#,
+        "",
+        "stdin:1: bad 'for' limit (number expected, got string)",
+    );
+    check_err(
+        r#"local s = 0 for i = 1, 3 do s = s + i end for i = "bad", 5, 1 do end"#,
+        "",
+        "stdin:1: bad 'for' initial value (number expected, got string)",
+    );
+    check_err(
+        r#"local s = 0 for i = 1, 3 do s = s + i end for i = 1, 5, false do end"#,
+        "",
+        "stdin:1: bad 'for' step (number expected, got boolean)",
+    );
+}
+
 /// Generic `for` loops with Lua and Rust iterators.
 #[test]
 fn generic_for() {

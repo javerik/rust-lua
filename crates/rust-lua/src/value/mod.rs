@@ -13,46 +13,67 @@ mod string;
 
 // #37 uses `Continuation` and `KStatus` through `object`.
 pub(crate) use object::{
-    CallInfo, ConstHash, Continuation, FrameCont, HookState, KStatus, LuaFunction, LuaProto,
-    Payload, ProtoData, RustClosure, RustFn, RustFunction, RustUpvals, Thread, ThreadInner,
-    ThreadStatus, Upvals, Upvalue, Userdata, cist, hook,
+    CallInfo, ConstHash, Continuation, FastFn, FrameCont, HookState, KStatus, LuaFunction,
+    LuaProto, Payload, ProtoData, RustClosure, RustFn, RustFunction, RustUpvals, Thread,
+    ThreadInner, ThreadStatus, Upvals, Upvalue, Userdata, cist, hook,
 };
 pub(crate) use string::{LuaString, MAX_SHORT_LEN, StringKind, hash_bytes};
 
 use crate::heap::{Gc, GcRef};
 use crate::table::Table;
 
-/// A Lua value.
-#[derive(Debug, Clone, Copy, Default)]
+/// A Lua value. The explicit discriminants are also the compact table tags
+/// (`table/array.rs` reconstructs this native representation after validation).
+#[derive(Debug, Clone, Copy, Default, zerocopy::TryFromBytes)]
 #[repr(u64)]
 pub(crate) enum Value {
     #[default]
-    Nil,
-    Boolean(bool),
-    Integer(i64),
-    Float(f64),
+    Nil = 0,
+    Boolean(bool) = 1,
+    Integer(i64) = 2,
+    Float(f64) = 3,
     /// A light userdata (`LUA_TLIGHTUSERDATA`): an opaque identity
     /// compared by value. The port has no pointers to hand out; the only
     /// light userdata are the upvalue identities of `debug.upvalueid`
     /// (#15). Placed before heap variants so all collectable variants are
     /// contiguous.
     #[cfg_attr(not(feature = "lib-debug"), allow(dead_code))]
-    LightUserdata(u64),
-    String(Gc<LuaString>),
-    Table(Gc<Table>),
-    LuaFunction(Gc<LuaFunction>),
-    RustFunction(Gc<RustFunction>),
+    LightUserdata(u64) = 4,
+    String(Gc<LuaString>) = 5,
+    Table(Gc<Table>) = 6,
+    LuaFunction(Gc<LuaFunction>) = 7,
+    RustFunction(Gc<RustFunction>) = 8,
     // Userdata are created by the libraries with `State::new_userdata` (#45).
     #[allow(dead_code)]
-    Userdata(Gc<Userdata>),
-    Thread(Gc<Thread>),
+    Userdata(Gc<Userdata>) = 9,
+    Thread(Gc<Thread>) = 10,
 }
+
+/// The basic type names (`luaT_typenames_`), indexed by [`Value::type_index`].
+pub(crate) const TYPE_NAMES: [&str; 8] = [
+    "nil", "boolean", "number", "string", "table", "function", "userdata", "thread",
+];
 
 impl Value {
     /// Whether the value is `nil`.
     #[inline]
     pub(crate) fn is_nil(self) -> bool {
         matches!(self, Value::Nil)
+    }
+
+    /// The index of [`type_name`](Self::type_name) in [`TYPE_NAMES`].
+    #[inline]
+    pub(crate) fn type_index(self) -> usize {
+        match self {
+            Value::Nil => 0,
+            Value::Boolean(_) => 1,
+            Value::Integer(_) | Value::Float(_) => 2,
+            Value::String(_) => 3,
+            Value::Table(_) => 4,
+            Value::LuaFunction(_) | Value::RustFunction(_) => 5,
+            Value::Userdata(_) | Value::LightUserdata(_) => 6,
+            Value::Thread(_) => 7,
+        }
     }
 
     /// The name of the value's type, as `type` returns it.

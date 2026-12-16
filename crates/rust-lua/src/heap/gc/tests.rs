@@ -12,6 +12,7 @@ fn roots(registry: Value) -> Roots<'static> {
         threads: &[],
         extra: &[],
         running: None,
+        shrink_stack_max: None,
     }
 }
 
@@ -97,6 +98,7 @@ fn everything_reachable_survives() {
         threads: &threads,
         extra: &extras,
         running: None,
+        shrink_stack_max: None,
     });
     assert_eq!(freed, 0);
     assert!(heap.contains(value));
@@ -210,6 +212,7 @@ fn should_collect_after_pause() {
         threads: &[],
         extra: &keep,
         running: None,
+        shrink_stack_max: None,
     };
     heap.full_gc(&roots);
     let live = heap.total_bytes();
@@ -242,6 +245,7 @@ fn stale_roots_and_references_are_ignored() {
         threads: &threads,
         extra: &extra,
         running: None,
+        shrink_stack_max: None,
     });
     assert_eq!(freed, 0);
 }
@@ -315,12 +319,12 @@ fn closures_keep_their_prototype_and_upvalues() {
         let mut const_hashes = data.const_hashes.to_vec();
         const_hashes.push(None); // a long string
         let p = heap.protos.get_mut(proto).unwrap();
-        p.data = alloc::rc::Rc::new(crate::value::ProtoData {
-            proto: data.proto.clone(),
-            constants: constants.into(),
-            const_hashes: const_hashes.into(),
-            protos: data.protos.clone(),
-        });
+        p.data = alloc::rc::Rc::new(crate::value::ProtoData::new(
+            data.proto.clone(),
+            constants.into(),
+            const_hashes.into(),
+            data.protos.clone(),
+        ));
         heap.lua_functions.get_mut(f).unwrap().upvals = vec![uv].into();
     }
     set(
@@ -359,6 +363,7 @@ fn open_upvalues_keep_their_thread_and_the_running_thread_is_a_root() {
         threads: &[],
         extra: &[],
         running: Some(&running),
+        shrink_stack_max: None,
     });
     assert_eq!(freed, 0);
     assert!(heap.contains(th) && heap.contains(uv) && heap.contains(on_stack));
@@ -1462,4 +1467,124 @@ fn codeparam_and_applyparam_handle_their_limits() {
         ((limit + 1) >> 1) * 0x10
     );
     assert_eq!(super::applyparam(0x70, i64::MAX), i64::MAX);
+}
+
+#[test]
+fn suspended_thread_stack_shrinks_in_non_emergency_atomic() {
+    let mut heap = Heap::default();
+    let registry = heap.alloc(Table::new());
+    let mut th = Thread::with_base_frame();
+    th.stack.resize(264, Value::Nil);
+    th.refresh_extra_bytes();
+    let thread = heap.alloc(th);
+    set(
+        &mut heap,
+        registry,
+        Value::Integer(1),
+        Value::Thread(thread),
+    );
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    // Emergency collection (`shrink_stack_max: None`): stack is not shrunk.
+    let emergency_roots = Roots {
+        registry: Value::Table(registry),
+        threads: &[],
+        extra: &[],
+        running: None,
+        shrink_stack_max: None,
+    };
+    heap.full_gc(&emergency_roots);
+    assert_eq!(heap.get(thread).unwrap().stack.len(), 264);
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    // Non-emergency incremental collection shrinks the stack and updates byte accounting.
+    let normal_roots = Roots {
+        registry: Value::Table(registry),
+        threads: &[],
+        extra: &[],
+        running: None,
+        shrink_stack_max: Some(crate::vm::stack::LUAI_MAXSTACK),
+    };
+    // `CallInfo::base()` has `top = 1 + LUA_MINSTACK = 21`, so `in_use = 22`
+    // and `luaD_shrinkstack` shrinks to `2 * in_use + EXTRA_STACK = 49`.
+    let expected_shrunk = 2 * (1 + crate::vm::LUA_MINSTACK + 1) + crate::vm::stack::EXTRA_STACK;
+    let bytes_before = heap.total_bytes();
+    heap.full_gc(&normal_roots);
+    let shrunk_len = heap.get(thread).unwrap().stack.len();
+    assert_eq!(shrunk_len, expected_shrunk);
+    assert!(heap.total_bytes() < bytes_before);
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    // Generational mode: enter generational mode, grow the old thread's stack again,
+    // and verify a minor collection shrinks it and keeps byte accounting exact.
+    heap.enter_gen(&normal_roots);
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+    {
+        let t = heap.get_mut(thread).unwrap();
+        let before = t.extra_bytes;
+        t.stack.resize(264, Value::Nil);
+        t.refresh_extra_bytes();
+        let after = t.extra_bytes;
+        heap.account_alloc(after - before);
+    }
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+    let bytes_before_minor = heap.total_bytes();
+    heap.young_collection(&normal_roots);
+    assert_eq!(heap.get(thread).unwrap().stack.len(), expected_shrunk);
+    assert!(heap.total_bytes() < bytes_before_minor);
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+}
+
+#[test]
+fn fixed_strings_survive_incremental_and_generational_collections() {
+    let mut heap = Heap::default();
+    let s1 = heap.new_string(b"__fixed_test_a");
+    let s2 = heap.new_string(b"__fixed_test_b");
+    heap.fix_string(s1);
+    heap.fix_string(s2);
+    // Fixing an already-fixed string is idempotent and does not double-count.
+    let fixed_bytes_before = heap.gc.fixed_bytes;
+    heap.fix_string(s1);
+    assert_eq!(heap.gc.fixed_bytes, fixed_bytes_before);
+    assert_eq!(heap.color_of(GcRef::String(s1)), Some(Color::Fixed));
+    assert_eq!(heap.age_of(GcRef::String(s1)), Some(Age::Old));
+
+    // Allocate garbage and run incremental full GC with empty roots.
+    let garbage = heap.new_string(b"ephemeral_string");
+    let empty = roots(Value::Nil);
+    heap.full_gc(&empty);
+    assert!(!heap.contains(garbage));
+    assert!(heap.contains(s1) && heap.contains(s2));
+    assert_eq!(heap.color_of(GcRef::String(s1)), Some(Color::Fixed));
+    assert_eq!(heap.new_string(b"__fixed_test_a"), s1);
+    assert_eq!(heap.color_of(GcRef::String(s1)), Some(Color::Fixed));
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    // Step through an incremental cycle with empty roots.
+    let garbage2 = heap.new_string(b"ephemeral_inc");
+    loop {
+        heap.step_once(&empty);
+        if heap.gc_state() == GcState::Pause {
+            break;
+        }
+    }
+    assert!(!heap.contains(garbage2));
+    assert!(heap.contains(s1) && heap.contains(s2));
+    assert_eq!(heap.color_of(GcRef::String(s1)), Some(Color::Fixed));
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    // Enter generational mode and run minor collections with empty roots.
+    heap.enter_gen(&empty);
+    assert!(heap.contains(s1) && heap.contains(s2));
+    assert_eq!(heap.color_of(GcRef::String(s1)), Some(Color::Fixed));
+    assert_eq!(heap.age_of(GcRef::String(s1)), Some(Age::Old));
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
+
+    let garbage3 = heap.new_string(b"ephemeral_gen");
+    heap.young_collection(&empty);
+    assert!(!heap.contains(garbage3));
+    assert!(heap.contains(s1) && heap.contains(s2));
+    assert_eq!(heap.new_string(b"__fixed_test_b"), s2);
+    assert_eq!(heap.color_of(GcRef::String(s2)), Some(Color::Fixed));
+    assert_eq!(heap.total_bytes(), heap.recount_bytes());
 }

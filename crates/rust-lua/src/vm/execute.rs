@@ -31,7 +31,7 @@ use core::sync::atomic::Ordering;
 use super::debug::{as_number, to_integer_ns};
 use super::meta::int_operands;
 #[cfg(not(feature = "opcode-stats"))]
-use super::stack::EXTRA_STACK;
+use super::stack::{EXTRA_STACK, FAST_WINDOW_STACK_LEN};
 use super::{LuaError, State, ValueRef};
 #[cfg(not(feature = "opcode-stats"))]
 use crate::atomics::AtomicBool;
@@ -39,9 +39,9 @@ use crate::compile::opcodes::{
     MAXARG_VC, OpCode, TagMethod, arg_a, arg_ax, arg_b, arg_bx, arg_c, arg_k, arg_sb, arg_sbx,
     arg_sc, arg_sj, arg_vb, arg_vc, op,
 };
-#[cfg(not(feature = "opcode-stats"))]
-use crate::heap::Heap;
 use crate::heap::{Gc, StaleHandle};
+#[cfg(not(feature = "opcode-stats"))]
+use crate::heap::{GcRef, Heap};
 use crate::number::{
     ArithError, ArithOp, F2I, Number, float_arith, float_to_int, int_arith, shiftl,
     str_to_num_coerce,
@@ -53,21 +53,80 @@ use crate::table::{Table, TableError};
 use crate::value::CallInfo;
 use crate::value::{ConstHash, LuaFunction, LuaProto, ProtoData, Upvalue, Value, cist};
 #[cfg(not(feature = "opcode-stats"))]
-use crate::value::{LuaString, RustFunction, Thread};
+use crate::value::{FastFn, LuaString, RustFunction, Thread};
 
 /// Number of entries in the per-state direct-mapped prototype cache.
 pub(super) const PROTO_CACHE_SIZE: usize = 64;
 pub(super) const PROTO_CACHE_MASK: usize = PROTO_CACHE_SIZE - 1;
+// `State::proto_cache_filled` has one bit per slot.
+const _: () = assert!(PROTO_CACHE_SIZE <= u64::BITS as usize);
+
+/// Backward jumps of the switch interpreter after which a thread without
+/// the threaded register window grows it (#118, `grow_window_at_backjump`):
+/// enough that coroutines running only short loops keep small stacks, few
+/// enough that a long loop leaves the switch loop at once.
+#[cfg(not(feature = "opcode-stats"))]
+const WINDOW_AFTER_BACKJUMPS: u32 = 64;
 
 /// Cached prototype metadata keyed by [`Gc<LuaProto>`] so all closures
 /// sharing a prototype (e.g. factory closures or composed chains) hit the
 /// same cache entry.
 pub(super) type CachedProto = (Gc<LuaProto>, Rc<ProtoData>);
 
+/// Number of entries in the per-state direct-mapped closure cache (#148).
+#[cfg(not(feature = "opcode-stats"))]
+pub(crate) const CLOSURE_CACHE_SIZE: usize = 128;
+// `State::closure_cache_filled` has one bit per slot.
+#[cfg(not(feature = "opcode-stats"))]
+const _: () = assert!(CLOSURE_CACHE_SIZE <= u128::BITS as usize);
+#[cfg(not(feature = "opcode-stats"))]
+pub(super) const CLOSURE_CACHE_MASK: usize = CLOSURE_CACHE_SIZE - 1;
+
+/// Cached closure metadata keyed by [`Gc<LuaFunction>`] so calls, tail calls
+/// and returns between different closures skip the heap arena lookup, upvalue
+/// unpacking and prototype cache lookup (#148).
+#[cfg(not(feature = "opcode-stats"))]
+#[derive(Debug, Clone)]
+#[repr(align(64))]
+pub(crate) struct CachedClosure {
+    pub(super) cl: Gc<LuaFunction>,
+    pub(super) proto: Gc<LuaProto>,
+    pub(super) data: Rc<ProtoData>,
+    pub(super) uv0: Option<Gc<Upvalue>>,
+    pub(super) uv1: Option<Gc<Upvalue>>,
+    pub(super) numparams: u8,
+    pub(super) maxstacksize: u8,
+}
+
 /// Whether `v` is false in a condition (`l_isfalse`).
 #[inline]
 pub(crate) fn is_false(v: Value) -> bool {
     matches!(v, Value::Nil | Value::Boolean(false))
+}
+
+/// Computes the remaining iteration count for an integer numeric `for` loop
+/// (`forprep` in `lvm.c`), or `None` if the loop is skipped. Caller must
+/// ensure `step != 0`.
+#[inline(always)]
+pub(super) fn for_prep_int(init: i64, limit: i64, step: i64) -> Option<u64> {
+    debug_assert_ne!(step, 0);
+    if step > 0 {
+        if init > limit {
+            return None;
+        }
+        let count = (limit as u64).wrapping_sub(init as u64);
+        Some(if step == 1 {
+            count
+        } else {
+            count / step as u64
+        })
+    } else {
+        if init < limit {
+            return None;
+        }
+        // `step + 1` avoids negating the minimum integer.
+        Some((init as u64).wrapping_sub(limit as u64) / ((-(step + 1)) as u64 + 1))
+    }
 }
 
 /// A number as a float, without string coercion (`tonumberns`).
@@ -328,16 +387,8 @@ impl State {
             let Some(limit) = self.for_limit(init, plimit, step)? else {
                 return Ok(true);
             };
-            let count = if step > 0 {
-                let count = (limit as u64).wrapping_sub(init as u64);
-                if step == 1 {
-                    count
-                } else {
-                    count / step as u64
-                }
-            } else {
-                // `step + 1` avoids negating the minimum integer.
-                (init as u64).wrapping_sub(limit as u64) / ((-(step + 1)) as u64 + 1)
+            let Some(count) = for_prep_int(init, limit, step) else {
+                return Ok(true);
             };
             let stack = &mut self.thread.stack;
             stack[ra] = Value::Integer(count as i64);
@@ -1380,6 +1431,38 @@ impl State {
         Ok(())
     }
 
+    /// `OP_TFORCALL`: calls the iterator, then, while a line or count hook
+    /// is set, runs the following `OP_TFORLOOP` itself (`l_tforcall`,
+    /// `goto l_tforloop` in `lvm.c`). Neither goes through
+    /// `luaG_traceexec` then, so count hooks see one instruction per generic
+    /// `for` step (#132). After a yield in the
+    /// iterator, `finish_op` completes the call and the loop fetches
+    /// `OP_TFORLOOP` normally, as `luaV_execute` does after `luaV_finishOp`.
+    fn op_tforcall(
+        &mut self,
+        f: &mut Frame,
+        data: &ProtoData,
+        i: u32,
+        trap: &mut bool,
+    ) -> Result<(), LuaError> {
+        self.op_misc(f, data, i, OpCode::TForCall, trap)?;
+        // Only a line or count hook can see the skipped check; without one,
+        // the threaded interpreter runs the `OP_TFORLOOP` with its `jit`
+        // backedge trap. Verified binary chunks may follow the call with
+        // another instruction, which is then fetched normally too.
+        let i = data.proto.code[f.pc];
+        if !self.line_or_count_hooked() || (i & 0x7f) as u8 != op::TForLoop {
+            return Ok(());
+        }
+        f.pc += 1;
+        #[cfg(feature = "opcode-stats")]
+        self.opcode_stats.record(OpCode::TForLoop);
+        if !self.reg(f.base, arg_a(i) + 3).is_nil() {
+            f.pc -= arg_bx(i) as usize; // continue the loop
+        }
+        Ok(())
+    }
+
     /// `OP_TFORPREP`: prepares a generic `for` loop.
     fn op_tforprep(&mut self, f: &mut Frame, i: u32, trap: &mut bool) -> Result<(), LuaError> {
         // Swap the control and the closing variables, and
@@ -1588,14 +1671,15 @@ impl State {
         if trap || self.thread.hooks.mask != 0 || self.heap.upval_epoch != f.uv_epoch {
             return None;
         }
-        if f.base + 256 > self.thread.stack.len()
-            && (self.thread_ref == self.main_thread || self.thread.stack.len() >= 64)
-            && f.base + 256 <= self.max_lua_stack + EXTRA_STACK
-        {
-            self.grow_fast_window(f.base);
-        }
         if f.base + 256 > self.thread.stack.len() {
-            return None;
+            if (self.thread_ref == self.main_thread || self.thread.stack.len() >= 64)
+                && f.base + 256 <= self.max_lua_stack + EXTRA_STACK
+            {
+                self.grow_fast_window(f.base);
+            }
+            if f.base + 256 > self.thread.stack.len() {
+                return None;
+            }
         }
         #[cfg(test)]
         let no_gc_stress = !self.gc_stress && !self.gc_step_stress;
@@ -1610,11 +1694,17 @@ impl State {
             thread_ref: self.thread_ref,
             interrupt: &self.interrupt,
             proto_cache: &self.proto_cache,
+            closure_cache: &self.closure_cache,
             fast_stack_limit,
             tm_index: (
                 self.tm_names[TagMethod::Index as usize],
                 self.tm_hashes[TagMethod::Index as usize],
             ),
+            fast_fns: &self.fast_fns,
+            n_ccalls: &mut th.n_ccalls,
+            tm_floor: &mut th.tm_floor,
+            errfunc: &mut th.errfunc,
+            pcall_nny: th.nny,
             tbc_empty,
             cont_empty,
             no_gc_stress,
@@ -1644,6 +1734,179 @@ impl State {
         ))
     }
 
+    /// Runs [`exec_threaded`](super::threaded::exec_threaded) directly when
+    /// the caller has already verified `hooks.mask == 0`, `upval_epoch ==
+    /// f.uv_epoch`, `!trap`, and `f.base + 256 <= stack.len()` (after a flat
+    /// coroutine switch, #162).
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[inline(always)]
+    fn run_threaded_direct(&mut self, f: &mut Frame) -> FastExit {
+        #[cfg(test)]
+        let no_gc_stress = !self.gc_stress && !self.gc_step_stress;
+        #[cfg(not(test))]
+        let no_gc_stress = true;
+        let th = &mut *self.thread;
+        let tbc_empty = th.tbc.is_empty();
+        let cont_empty = th.continuations.is_empty();
+        let fast_stack_limit = th.stack.len().saturating_sub(260);
+        let mut ctx = FastCtx {
+            open_upvals: &mut th.open_upvals,
+            thread_ref: self.thread_ref,
+            interrupt: &self.interrupt,
+            proto_cache: &self.proto_cache,
+            closure_cache: &self.closure_cache,
+            fast_stack_limit,
+            tm_index: (
+                self.tm_names[TagMethod::Index as usize],
+                self.tm_hashes[TagMethod::Index as usize],
+            ),
+            fast_fns: &self.fast_fns,
+            n_ccalls: &mut th.n_ccalls,
+            tm_floor: &mut th.tm_floor,
+            errfunc: &mut th.errfunc,
+            pcall_nny: th.nny,
+            tbc_empty,
+            cont_empty,
+            no_gc_stress,
+            exit: FastExit::ReloadFrame,
+        };
+        super::threaded::exec_threaded(
+            &mut self.heap,
+            &mut th.stack,
+            &mut th.frames,
+            &mut th.top,
+            f,
+            &mut ctx,
+        );
+        ctx.exit
+    }
+
+    /// Starts the Lua function at `func`, called from Rust with the
+    /// arguments up to the top, in the threaded interpreter without going
+    /// through [`precall`](Self::precall) and [`execute`](Self::execute)
+    /// (#116). It applies to a closure of [`State::closure_cache`] (its
+    /// second miss caches it for the next call) while no hook or interrupt
+    /// is set and the frame's 256-slot register window and
+    /// stack fit, and then returns `Ok(true)`: the frame is pushed as by
+    /// `precall` (marked `FRESH`) and run. A return of at most one result
+    /// ends inside the threaded interpreter (`FastExit::FreshReturn`); any
+    /// other exit goes to `execute` as its pending exit. `Ok(false)` changes
+    /// nothing, and the caller takes the general path.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(super) fn call_lua_fresh(&mut self, func: usize, nresults: i32) -> Result<bool, LuaError> {
+        let Value::LuaFunction(cl) = self.thread.stack[func] else {
+            return Ok(false);
+        };
+        let slot = cl.index() as usize & CLOSURE_CACHE_MASK;
+        let Some(cc) = self.closure_cache[slot].as_ref().filter(|cc| cc.cl == cl) else {
+            // A function called only from Rust is never cached by `OP_CALL`.
+            // Cache it on its second miss: a function called once (a
+            // coroutine body, a `pcall` of a new closure) costs a store.
+            if self.fresh_miss[slot] == Some(cl) {
+                self.cache_closure(cl);
+            } else {
+                self.fresh_miss[slot] = Some(cl);
+            }
+            return Ok(false);
+        };
+        let th = &mut *self.thread;
+        let base = func + 1;
+        let fsize = usize::from(cc.maxstacksize);
+        if th.hooks.mask != 0
+            || self.interrupt.load(core::sync::atomic::Ordering::Relaxed)
+            || base + 256 > th.stack.len()
+            || th.stack.len() <= th.top + fsize + EXTRA_STACK
+        {
+            return Ok(false);
+        }
+        let nfixparams = usize::from(cc.numparams);
+        let narg = th.top - base;
+        th.push_frame(super::CallInfo::lua(
+            func,
+            base + fsize,
+            nresults,
+            cist::FRESH,
+        ));
+        if narg < nfixparams {
+            let missing = nfixparams - narg;
+            th.stack[th.top..th.top + missing].fill(Value::Nil);
+            th.top += missing;
+        }
+        let mut f = Frame {
+            ci: th.frames.len() - 1,
+            base,
+            pc: 0,
+            cl,
+            proto: cc.proto,
+            uv0: cc.uv0,
+            uv1: cc.uv1,
+            uv_epoch: self.heap.upval_epoch,
+        };
+        #[cfg(test)]
+        let no_gc_stress = !self.gc_stress && !self.gc_step_stress;
+        #[cfg(not(test))]
+        let no_gc_stress = true;
+        let mut ctx = FastCtx {
+            open_upvals: &mut th.open_upvals,
+            thread_ref: self.thread_ref,
+            interrupt: &self.interrupt,
+            proto_cache: &self.proto_cache,
+            closure_cache: &self.closure_cache,
+            fast_stack_limit: th.stack.len().saturating_sub(260),
+            tm_index: (
+                self.tm_names[TagMethod::Index as usize],
+                self.tm_hashes[TagMethod::Index as usize],
+            ),
+            fast_fns: &self.fast_fns,
+            n_ccalls: &mut th.n_ccalls,
+            tm_floor: &mut th.tm_floor,
+            errfunc: &mut th.errfunc,
+            pcall_nny: th.nny,
+            tbc_empty: th.tbc.is_empty(),
+            cont_empty: th.continuations.is_empty(),
+            no_gc_stress,
+            exit: FastExit::ReloadFrame,
+        };
+        super::threaded::exec_threaded_fresh(
+            &mut self.heap,
+            &mut th.stack,
+            &mut th.frames,
+            &mut th.top,
+            &mut f,
+            &mut ctx,
+            &cc.data,
+        );
+        let exit = ctx.exit;
+        if !matches!(exit, FastExit::FreshReturn) {
+            self.execute_exit(&(f, exit))?;
+        }
+        Ok(true)
+    }
+
+    /// The rest of a run that [`call_lua_fresh`](Self::call_lua_fresh)
+    /// started in the threaded interpreter, from `pending`, its first exit
+    /// other than a fresh return. The run's `FRESH` frame, the one
+    /// `call_lua_fresh` pushed, is found here rather than kept across the
+    /// run, which cost every call from Rust a spilled register: the frames
+    /// above it are the ones the run pushed before the exit. Out of line:
+    /// most calls from Rust return without such an exit.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(never)]
+    fn execute_exit(&mut self, pending: &(Frame, FastExit)) -> Result<(), LuaError> {
+        let ci = pending.0.ci;
+        let frames = &self.thread.frames;
+        let base = (0..=ci)
+            .rev()
+            .find(|&c| frames[c].status & cist::FRESH != 0)
+            .unwrap_or(0);
+        self.execute_protected(base, ci, Some(pending))
+    }
+
     /// Grows the stack so the frame at `base` has the threaded VM's 256-slot
     /// register window, unless that would exceed the memory limit (#111):
     /// the growth is speculative, so it never collects or fails, and the
@@ -1654,7 +1917,7 @@ impl State {
     fn grow_fast_window(&mut self, base: usize) {
         let len = self.thread.stack.len();
         let target = if base <= 8 {
-            264
+            FAST_WINDOW_STACK_LEN
         } else {
             (base + 512).max(len + (len >> 1))
         };
@@ -1667,6 +1930,40 @@ impl State {
         self.thread.stack.resize(grow_to, Value::Nil);
         self.thread.refresh_extra_bytes();
         self.heap.sync_running_thread(&self.thread);
+    }
+
+    /// Counts a backward jump of the switch loop (`OP_JMP` back,
+    /// `OP_FORLOOP`, `OP_TFORLOOP`) on a stack without the threaded register
+    /// window, and grows the window once the thread has taken
+    /// [`WINDOW_AFTER_BACKJUMPS`] of them: the loop then runs in the threaded
+    /// interpreter (and reaches the `jit` backedge trap) from its next
+    /// iteration on. `run_fast_step` grows the window only on the main
+    /// thread or a stack of at least 64 slots, and a fresh coroutine's
+    /// stack is smaller, so without this loops inside coroutines never left
+    /// the switch loop (#118). The threshold keeps coroutines that run no
+    /// loop or only short ones at their small stacks without waiting for a
+    /// collection to shrink them. Under a memory limit the growth stays
+    /// speculative (`grow_fast_window`).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    #[cfg_attr(debug_assertions, inline(never))]
+    fn grow_window_at_backjump(&mut self, base: usize) {
+        #[cfg(not(feature = "opcode-stats"))]
+        if base + 256 > self.thread.stack.len() {
+            self.count_slow_backjump(base);
+        }
+        #[cfg(feature = "opcode-stats")]
+        let _ = base;
+    }
+
+    /// The counting part of [`grow_window_at_backjump`](Self::grow_window_at_backjump).
+    #[cfg(not(feature = "opcode-stats"))]
+    #[inline(never)]
+    fn count_slow_backjump(&mut self, base: usize) {
+        let n = self.thread.slow_backjumps.saturating_add(1);
+        self.thread.slow_backjumps = n;
+        if n >= WINDOW_AFTER_BACKJUMPS && base + 256 <= self.max_lua_stack + EXTRA_STACK {
+            self.grow_fast_window(base);
+        }
     }
 
     /// Loads the active Lua frame `ci` and ensures its prototype is in
@@ -1694,7 +1991,10 @@ impl State {
             matches!(&self.proto_cache[cache_idx], Some((cached_p, _)) if *cached_p == proto);
         if !cache_match {
             let func = self.heap.get(cl)?;
+            #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+            func.data.hotloops.classify_backedges(&func.data.proto.code);
             self.proto_cache[cache_idx] = Some((proto, func.data.clone()));
+            self.proto_cache_filled |= 1u64 << cache_idx;
         }
         Ok(Frame {
             ci,
@@ -1706,6 +2006,69 @@ impl State {
             uv1,
             uv_epoch: *cached_epoch,
         })
+    }
+
+    /// Clears [`State::closure_cache`] after `debug.upvaluejoin` mutates
+    /// upvalues.
+    #[cfg(not(feature = "opcode-stats"))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn clear_closure_cache(&mut self) {
+        self.clear_closure_slots();
+    }
+
+    /// Empties the populated [`State::closure_cache`] slots, as recorded in
+    /// [`State::closure_cache_filled`].
+    #[cfg(not(feature = "opcode-stats"))]
+    #[inline]
+    pub(crate) fn clear_closure_slots(&mut self) {
+        let mut filled = core::mem::take(&mut self.closure_cache_filled);
+        while filled != 0 {
+            self.closure_cache[filled.trailing_zeros() as usize] = None;
+            filled &= filled - 1;
+        }
+    }
+
+    /// Inserts the Lua closure at frame `ci` into [`State::closure_cache`].
+    #[cfg(not(feature = "opcode-stats"))]
+    #[cold]
+    #[inline(never)]
+    fn cache_frame_closure(&mut self, ci: usize) {
+        if let Some(frame) = self.thread.frames.get(ci) {
+            if let Some(&Value::LuaFunction(cl)) = self.thread.stack.get(frame.func) {
+                self.cache_closure(cl);
+            }
+        }
+    }
+
+    /// Inserts `cl` into [`State::closure_cache`] if not already cached.
+    #[cfg(not(feature = "opcode-stats"))]
+    #[cold]
+    #[inline(never)]
+    fn cache_closure(&mut self, cl: Gc<LuaFunction>) {
+        let idx = cl.index() as usize & CLOSURE_CACHE_MASK;
+        if matches!(&self.closure_cache[idx], Some(cc) if cc.cl == cl) {
+            return;
+        }
+        if let Ok(lf) = self.heap.get(cl) {
+            let proto = lf.proto;
+            let (uv0, uv1) = lf.upvals.first_two();
+            #[cfg(feature = "jit")]
+            lf.data.hotloops.classify_backedges(&lf.data.proto.code);
+            let numparams = lf.data.proto.numparams;
+            let maxstacksize = lf.data.proto.maxstacksize;
+            let data = lf.data.clone();
+            self.closure_cache[idx] = Some(CachedClosure {
+                cl,
+                proto,
+                data,
+                uv0,
+                uv1,
+                numparams,
+                maxstacksize,
+            });
+            self.closure_cache_filled |= 1u128 << idx;
+        }
     }
 
     /// Fetches `ProtoData` for `(cl, proto)` via `proto_cache`.
@@ -1722,7 +2085,10 @@ impl State {
             }
         }
         let rc = self.heap.get(cl)?.data.clone();
+        #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+        rc.hotloops.classify_backedges(&rc.proto.code);
         self.proto_cache[cidx] = Some((proto, rc.clone()));
+        self.proto_cache_filled |= 1u64 << cidx;
         Ok(rc)
     }
 
@@ -1734,11 +2100,357 @@ impl State {
     /// of every arm would get its own stack slot: the C-call limit
     /// ([`LUAI_MAXCCALLS`](super::LUAI_MAXCCALLS)) nests `execute`, and the
     /// nesting must fit the stack of a thread.
-    pub(crate) fn execute(&mut self, mut ci: usize) -> Result<(), LuaError> {
+    #[inline(always)]
+    pub(crate) fn execute(&mut self, ci: usize) -> Result<(), LuaError> {
+        #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+        {
+            self.execute_protected(ci, ci, None)
+        }
+        #[cfg(any(debug_assertions, feature = "opcode-stats"))]
+        {
+            self.execute_from(ci)
+        }
+    }
+
+    /// [`execute_from`](Self::execute_from) `ci`, recovering from the errors
+    /// inside the protected calls that the threaded interpreter runs as
+    /// frames of its own (#159, [`cist::PCALLED`]): an error goes to the
+    /// topmost such frame above frame `base`, the run's `FRESH` frame
+    /// (`luaD_throw` to the innermost `luaD_rawrunprotected`), where
+    /// [`recover_pcall_frame`](Self::recover_pcall_frame) returns `false`
+    /// and the error object from its `pcall`, and the run goes on with the
+    /// `pcall`'s caller. An inner run that returned an error left no such
+    /// frame above its own `FRESH` frame, and the frames below `base`
+    /// belong to an outer run. A run that continues after a yield
+    /// (`unroll`) has none: they are pushed only where nothing can yield.
+    /// On the way out of the loop, so a call costs no more than a `?`.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(super) fn execute_protected(
+        &mut self,
+        base: usize,
+        mut ci: usize,
+        mut pending: Option<&(Frame, FastExit)>,
+    ) -> Result<(), LuaError> {
+        #[cfg(feature = "lib-coroutine")]
+        let resume_base = self.flat_resumes.len();
+        loop {
+            match self.execute_from(
+                ci,
+                pending,
+                #[cfg(feature = "lib-coroutine")]
+                resume_base,
+            ) {
+                Ok(()) => {
+                    #[cfg(feature = "lib-coroutine")]
+                    if self.flat_resumes.len() > resume_base {
+                        let nres = self.thread.top - 1;
+                        match self.finish_flat_return_nres(nres) {
+                            Ok(next_ci) => {
+                                ci = next_ci;
+                                pending = None;
+                                continue;
+                            }
+                            Err(e) => {
+                                ci = self.recover_in_run(base, resume_base, e)?;
+                                pending = None;
+                                continue;
+                            }
+                        }
+                    }
+                    return Ok(());
+                }
+                Err(e) => {
+                    #[cfg(feature = "lib-coroutine")]
+                    let has_flat = self.flat_resumes.len() > resume_base;
+                    #[cfg(not(feature = "lib-coroutine"))]
+                    let has_flat = false;
+                    if e.passes_protected() && !has_flat {
+                        return Err(e);
+                    }
+                    ci = self.recover_in_run(
+                        base,
+                        #[cfg(feature = "lib-coroutine")]
+                        resume_base,
+                        e,
+                    )?;
+                    pending = None;
+                }
+            }
+        }
+    }
+
+    /// Materializes the omitted Rust `CallInfo` frame on a resumer thread `co`
+    /// that is waiting in [`State::flat_resumes`] (#162), so `debug.traceback`,
+    /// `debug.getinfo`, and `debug.getlocal`/`setlocal` see the exact same
+    /// `[C]` frame as the general path.
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[cold]
+    #[inline(never)]
+    pub(crate) fn materialize_flat_frame(&mut self, co: Gc<Thread>) {
+        for flat in &mut self.flat_resumes {
+            let idx = flat.resumer_idx as usize;
+            if self.resumers.get(idx) == Some(&co) && !flat.frame_pushed() {
+                if let Ok(th) = self.heap.get_mut(co) {
+                    let func = flat.func as usize;
+                    let first = func + 1 + usize::from(flat.is_resume());
+                    th.push_frame(crate::value::CallInfo::rust(
+                        func,
+                        first,
+                        i32::from(flat.nresults),
+                        cist::C,
+                    ));
+                    flat.flags |= FLAT_FRAME_PUSHED;
+                }
+            }
+        }
+    }
+
+    /// Attempts a flat coroutine switch inside [`execute_from`](Self::execute_from)
+    /// (#162, `lua_resume`, `auxresume`, `luaB_auxwrap`). Swaps `f` with the
+    /// target's parked frame in place when resuming a yielded coroutine.
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[inline(always)]
+    #[allow(clippy::too_many_arguments)]
+    fn try_flat_resume(
+        &mut self,
+        f: &mut Frame,
+        co: Gc<Thread>,
+        func: usize,
+        first: usize,
+        narg: usize,
+        nresults: i32,
+        flags: u8,
+    ) -> Result<Option<crate::heap::FlatResumeStart>, LuaError> {
+        let is_tfor = flags & FLAT_TFOR != 0;
+        let extra_c = u32::from(is_tfor);
+        if co == self.thread_ref || self.thread.n_ccalls + 1 + extra_c >= self.max_c_calls {
+            return Ok(None);
+        }
+        let ci_resumer = f.ci;
+        #[cfg(test)]
+        let gc_due = self.gc_stress
+            || self.gc_step_stress
+            || self.heap.should_collect()
+            || self.heap.memory_limit().is_some();
+        #[cfg(not(test))]
+        let gc_due = self.heap.should_collect() || self.heap.memory_limit().is_some();
+        let mut frame_pushed = false;
+        if gc_due {
+            self.thread.top = first + narg;
+            if is_tfor {
+                self.thread.n_ccalls += 1;
+            }
+            self.thread
+                .push_frame(crate::value::CallInfo::rust(func, first, nresults, cist::C));
+            self.check_gc()?;
+            if self.thread.hooks.mask != 0 {
+                self.thread.frames.pop();
+                if is_tfor {
+                    self.thread.n_ccalls -= 1;
+                }
+                return Ok(None);
+            }
+            frame_pushed = true;
+        } else if is_tfor {
+            self.thread.n_ccalls += 1;
+        }
+        let n_ccalls = self.thread.n_ccalls;
+        let start = self.heap.switch_thread_flat_resume(
+            self.thread_ref,
+            co,
+            &mut self.thread,
+            f,
+            first,
+            narg,
+            n_ccalls,
+            self.max_lua_stack,
+        )?;
+        match start {
+            crate::heap::FlatResumeStart::Fallback => {
+                if frame_pushed {
+                    self.thread.frames.pop();
+                }
+                if is_tfor {
+                    self.thread.n_ccalls -= 1;
+                }
+                Ok(None)
+            }
+            start => {
+                let resumer_idx = self.resumers.len() as u32;
+                self.resumers.push(self.thread_ref);
+                self.thread_ref = co;
+                self.flat_resumes.push(FlatResume {
+                    func: func as u32,
+                    ci: ci_resumer as u32,
+                    resumer_idx,
+                    nresults: nresults as i16,
+                    flags: flags | if frame_pushed { FLAT_FRAME_PUSHED } else { 0 },
+                });
+                Ok(Some(start))
+            }
+        }
+    }
+
+    /// Cold path for [`Heap::switch_thread_flat_yield`] /
+    /// [`Heap::switch_thread_flat_return`] when the resumer has hooks enabled
+    /// or its stack overflowed (`"too many results to resume"`).
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[cold]
+    #[inline(never)]
+    fn finish_flat_return_slow(
+        &mut self,
+        flat: FlatResume,
+        co: Gc<Thread>,
+        nres: usize,
+        outcome: crate::heap::FlatReturnOutcome,
+    ) -> Result<(), LuaError> {
+        let resumer_ci = flat.ci as usize;
+        match outcome {
+            crate::heap::FlatReturnOutcome::DoneReload => {
+                if flat.frame_pushed() {
+                    self.thread.frames.pop();
+                }
+                if flat.is_tfor() {
+                    self.thread.n_ccalls -= 1;
+                }
+                Ok(())
+            }
+            crate::heap::FlatReturnOutcome::NeedPoscall => {
+                if !flat.frame_pushed() {
+                    let func = flat.func as usize;
+                    let first = func + 1 + usize::from(flat.is_resume());
+                    self.thread.push_frame(crate::value::CallInfo::rust(
+                        func,
+                        first,
+                        i32::from(flat.nresults),
+                        cist::C,
+                    ));
+                }
+                if flat.is_resume() {
+                    let first = self.thread.top - nres;
+                    self.thread.stack[first - 1] = Value::Boolean(true);
+                    self.poscall(resumer_ci + 1, nres + 1)?;
+                } else {
+                    self.poscall(resumer_ci + 1, nres)?;
+                }
+                if flat.is_tfor() {
+                    self.thread.n_ccalls -= 1;
+                }
+                Ok(())
+            }
+            crate::heap::FlatReturnOutcome::Overflow => {
+                self.heap.get_mut(co)?.clear_dead();
+                if !flat.frame_pushed() {
+                    let func = flat.func as usize;
+                    let first = func + 1 + usize::from(flat.is_resume());
+                    self.thread.push_frame(crate::value::CallInfo::rust(
+                        func,
+                        first,
+                        i32::from(flat.nresults),
+                        cist::C,
+                    ));
+                }
+                let msg = self.heap.new_string(b"too many results to resume");
+                self.push(Value::String(msg))?;
+                if flat.is_resume() {
+                    let first = self.thread.top - 1;
+                    self.thread.stack[first - 1] = Value::Boolean(false);
+                    self.poscall(resumer_ci + 1, 2)?;
+                    Ok(())
+                } else {
+                    Err(super::corolib::finish_aux_wrap_error(self, co)?)
+                }
+            }
+            crate::heap::FlatReturnOutcome::Done => unreachable!(),
+        }
+    }
+
+    /// Pops one [`FlatResume`] boundary and delivers `nres` values from the
+    /// running coroutine to its resumer, returning the resumer's frame index.
+    #[cfg(all(
+        not(debug_assertions),
+        not(feature = "opcode-stats"),
+        feature = "lib-coroutine"
+    ))]
+    #[inline(never)]
+    pub(super) fn finish_flat_return_nres(&mut self, nres: usize) -> Result<usize, LuaError> {
+        let flat = self.flat_resumes.pop().expect("flat resume boundary");
+        let co = self.thread_ref;
+        let prev = self.resumers.pop().expect("resumer exists");
+        let outcome = self.heap.switch_thread_flat_return(
+            co,
+            prev,
+            &mut self.thread,
+            nres,
+            flat.func as usize,
+            i32::from(flat.nresults),
+            flat.is_resume(),
+            self.max_lua_stack,
+        )?;
+        self.thread_ref = prev;
+        if outcome == crate::heap::FlatReturnOutcome::DoneReload {
+            if flat.frame_pushed() {
+                self.thread.frames.pop();
+            }
+            if flat.is_tfor() {
+                self.thread.n_ccalls -= 1;
+            }
+            return Ok(flat.ci as usize);
+        }
+        self.finish_flat_return_slow(flat, co, nres, outcome)?;
+        Ok(flat.ci as usize)
+    }
+
+    /// The body of [`execute`](Self::execute). In release builds `pending`
+    /// is a frame that [`call_lua_fresh`](Self::call_lua_fresh) ran in the
+    /// threaded interpreter, with the exit it ended with other than a fresh
+    /// return: the loop starts by handling that exit, as if `run_fast_step`
+    /// had returned it. It is a reference so that the usual `None` costs a
+    /// null test per frame and per fast step, not a copy (#116).
+    fn execute_from(
+        &mut self,
+        mut ci: usize,
+        #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))] mut pending: Option<&(
+            Frame,
+            FastExit,
+        )>,
+        #[cfg(all(
+            not(debug_assertions),
+            not(feature = "opcode-stats"),
+            feature = "lib-coroutine"
+        ))]
+        resume_base: usize,
+    ) -> Result<(), LuaError> {
+        #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+        let mut cached_epoch = match pending {
+            Some((f, _)) => f.uv_epoch,
+            None => self.heap.upval_epoch,
+        };
+        #[cfg(any(debug_assertions, feature = "opcode-stats"))]
         let mut cached_epoch = self.heap.upval_epoch;
         let mut slow_data: Option<(Gc<LuaProto>, Rc<ProtoData>)> = None;
         'frame: loop {
-            // `startfunc` and `returning`.
+            // `startfunc` and `returning`. A pending exit belongs to the first
+            // frame and its first fast step, which follow without a `continue`.
+            #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+            let mut f = match pending {
+                Some((f, _)) => *f,
+                None => self.load_frame(ci, &mut cached_epoch)?,
+            };
+            #[cfg(any(debug_assertions, feature = "opcode-stats"))]
             let mut f = self.load_frame(ci, &mut cached_epoch)?;
             // Hooks or an interrupt (`trap`, `luaG_tracecall`).
             let mut trap = self.hook_trap();
@@ -1746,50 +2458,227 @@ impl State {
                 trap = false; // until `OP_VARARGPREP` refreshes it
             }
             loop {
+                #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+                let exit = match pending.take() {
+                    Some((_, exit)) => Some(*exit),
+                    None => self.run_fast_step(&mut f, trap),
+                };
+                #[cfg(all(debug_assertions, not(feature = "opcode-stats")))]
+                let exit = self.run_fast_step(&mut f, trap);
                 #[cfg(not(feature = "opcode-stats"))]
-                let slow_i = match self.run_fast_step(&mut f, trap) {
-                    Some(exit) => {
+                #[cfg_attr(
+                    any(debug_assertions, not(feature = "lib-coroutine")),
+                    allow(unused_mut, clippy::never_loop)
+                )]
+                let slow_i = if let Some(mut exit) = exit {
+                    loop {
                         ci = f.ci;
                         match exit {
                             FastExit::ReloadFrame => {
                                 self.thread.frames[ci].savedpc = f.pc as u32;
+                                self.cache_frame_closure(ci);
                                 continue 'frame;
                             }
                             FastExit::Trap => {
                                 trap = true;
-                                continue;
+                                break None;
                             }
                             FastExit::Stale => return Err(LuaError::stale()),
+                            #[cfg(all(not(debug_assertions), feature = "lib-coroutine"))]
+                            FastExit::CoResume(call_i, rh) => {
+                                let ra = f.base + arg_a(call_i) as usize;
+                                let b = arg_b(call_i) as usize;
+                                let nresults = arg_c(call_i) as i32 - 1;
+                                self.thread.frames[ci].savedpc = f.pc as u32;
+                                let mut resumed = None;
+                                if b >= 2 {
+                                    if let Value::Thread(co) = self.thread.stack[ra + 1] {
+                                        resumed = self.try_flat_resume(
+                                            &mut f,
+                                            co,
+                                            ra,
+                                            ra + 2,
+                                            b - 2,
+                                            nresults,
+                                            FLAT_RESUME,
+                                        )?;
+                                    }
+                                }
+                                match resumed {
+                                    Some(crate::heap::FlatResumeStart::Yielded) => {
+                                        cached_epoch = f.uv_epoch;
+                                    }
+                                    Some(crate::heap::FlatResumeStart::Fresh) => {
+                                        ci = 1;
+                                        continue 'frame;
+                                    }
+                                    _ => {
+                                        self.thread.top = ra + b;
+                                        self.precall_rust_fast(rh, ra, nresults, 0)?;
+                                        if self.heap.upval_epoch != cached_epoch {
+                                            continue 'frame;
+                                        }
+                                        trap = self.hook_trap();
+                                        break None;
+                                    }
+                                }
+                            }
                             FastExit::RustCall(call_i, rh) => {
                                 let ra = f.base + arg_a(call_i) as usize;
                                 let b = arg_b(call_i) as usize;
                                 let nresults = arg_c(call_i) as i32 - 1;
                                 self.thread.frames[ci].savedpc = f.pc as u32;
-                                self.thread.top = ra + b;
-                                self.precall_rust_fast(rh, ra, nresults, 0)?;
-                                if self.heap.upval_epoch != cached_epoch {
-                                    continue 'frame;
+                                #[cfg(all(not(debug_assertions), feature = "lib-coroutine"))]
+                                {
+                                    let (rf, has_closure, wrap_co) = {
+                                        let function = self.heap.get(rh)?;
+                                        let wrap_co = if core::ptr::fn_addr_eq(
+                                            function.func,
+                                            super::corolib::aux_wrap as crate::value::RustFn,
+                                        ) {
+                                            match function.upvalues {
+                                                crate::value::RustUpvals::Inline1(
+                                                    [Value::Thread(co)],
+                                                ) => Some(co),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        (function.func, function.closure.is_some(), wrap_co)
+                                    };
+                                    let resumed = match wrap_co {
+                                        Some(co) => self.try_flat_resume(
+                                            &mut f,
+                                            co,
+                                            ra,
+                                            ra + 1,
+                                            b - 1,
+                                            nresults,
+                                            0,
+                                        )?,
+                                        None => None,
+                                    };
+                                    match resumed {
+                                        Some(crate::heap::FlatResumeStart::Yielded) => {
+                                            cached_epoch = f.uv_epoch;
+                                        }
+                                        Some(crate::heap::FlatResumeStart::Fresh) => {
+                                            ci = 1;
+                                            continue 'frame;
+                                        }
+                                        _ => {
+                                            self.thread.top = ra + b;
+                                            self.precall_rust_resolved(
+                                                rh,
+                                                rf,
+                                                has_closure,
+                                                ra,
+                                                nresults,
+                                                0,
+                                            )?;
+                                            if self.heap.upval_epoch != cached_epoch {
+                                                continue 'frame;
+                                            }
+                                            trap = self.hook_trap();
+                                            break None;
+                                        }
+                                    }
                                 }
-                                trap = self.hook_trap();
-                                continue;
+                                #[cfg(any(debug_assertions, not(feature = "lib-coroutine")))]
+                                {
+                                    self.thread.top = ra + b;
+                                    self.precall_rust_fast(rh, ra, nresults, 0)?;
+                                    if self.heap.upval_epoch != cached_epoch {
+                                        continue 'frame;
+                                    }
+                                    trap = self.hook_trap();
+                                    break None;
+                                }
                             }
                             FastExit::TForRustCall(tf_i, rh) => {
                                 let ra = f.base + arg_a(tf_i) as usize;
                                 let nresults = arg_c(tf_i) as i32;
                                 self.thread.frames[ci].savedpc = f.pc as u32;
-                                self.thread.top = ra + 6;
-                                self.thread.n_ccalls += 1;
-                                if self.thread.n_ccalls >= self.max_c_calls {
-                                    self.check_stack(0)?;
-                                    self.check_cstack()?;
+                                #[cfg(all(not(debug_assertions), feature = "lib-coroutine"))]
+                                {
+                                    let (rf, has_closure, wrap_co) = {
+                                        let function = self.heap.get(rh)?;
+                                        let wrap_co = if core::ptr::fn_addr_eq(
+                                            function.func,
+                                            super::corolib::aux_wrap as crate::value::RustFn,
+                                        ) {
+                                            match function.upvalues {
+                                                crate::value::RustUpvals::Inline1(
+                                                    [Value::Thread(co)],
+                                                ) => Some(co),
+                                                _ => None,
+                                            }
+                                        } else {
+                                            None
+                                        };
+                                        (function.func, function.closure.is_some(), wrap_co)
+                                    };
+                                    let resumed = match wrap_co {
+                                        Some(co) => self.try_flat_resume(
+                                            &mut f,
+                                            co,
+                                            ra + 3,
+                                            ra + 4,
+                                            2,
+                                            nresults,
+                                            FLAT_TFOR,
+                                        )?,
+                                        None => None,
+                                    };
+                                    match resumed {
+                                        Some(crate::heap::FlatResumeStart::Yielded) => {
+                                            cached_epoch = f.uv_epoch;
+                                        }
+                                        Some(crate::heap::FlatResumeStart::Fresh) => {
+                                            ci = 1;
+                                            continue 'frame;
+                                        }
+                                        _ => {
+                                            self.thread.top = ra + 6;
+                                            self.thread.n_ccalls += 1;
+                                            if self.thread.n_ccalls >= self.max_c_calls {
+                                                self.check_stack(0)?;
+                                                self.check_cstack()?;
+                                            }
+                                            self.precall_rust_resolved(
+                                                rh,
+                                                rf,
+                                                has_closure,
+                                                ra + 3,
+                                                nresults,
+                                                0,
+                                            )?;
+                                            self.thread.n_ccalls -= 1;
+                                            if self.heap.upval_epoch != cached_epoch {
+                                                continue 'frame;
+                                            }
+                                            trap = self.hook_trap();
+                                            break None;
+                                        }
+                                    }
                                 }
-                                self.precall_rust_fast(rh, ra + 3, nresults, 0)?;
-                                self.thread.n_ccalls -= 1;
-                                if self.heap.upval_epoch != cached_epoch {
-                                    continue 'frame;
+                                #[cfg(any(debug_assertions, not(feature = "lib-coroutine")))]
+                                {
+                                    self.thread.top = ra + 6;
+                                    self.thread.n_ccalls += 1;
+                                    if self.thread.n_ccalls >= self.max_c_calls {
+                                        self.check_stack(0)?;
+                                        self.check_cstack()?;
+                                    }
+                                    self.precall_rust_fast(rh, ra + 3, nresults, 0)?;
+                                    self.thread.n_ccalls -= 1;
+                                    if self.heap.upval_epoch != cached_epoch {
+                                        continue 'frame;
+                                    }
+                                    trap = self.hook_trap();
+                                    break None;
                                 }
-                                trap = self.hook_trap();
-                                continue;
                             }
                             #[cfg(not(debug_assertions))]
                             FastExit::TailRustCall(tc_i) => {
@@ -1798,16 +2687,23 @@ impl State {
                                 let b = arg_b(tc_i) as usize;
                                 self.thread.top = ra + b;
                                 let n = self.precall_rust(ra, -1, 0)?;
-                                let fresh = self.thread.frames[ci].status & cist::FRESH != 0;
+                                let status = self.thread.frames[ci].status;
                                 self.poscall(ci, n)?;
-                                if fresh {
+                                if status & cist::FRESH != 0 {
                                     return Ok(());
                                 }
                                 ci -= 1;
+                                if status & cist::TMRES != 0 {
+                                    self.finish_tm_return(ci)?;
+                                }
+                                if status & cist::PCALLED != 0 {
+                                    self.finish_pcall_frame(ci)?;
+                                    ci -= 1;
+                                }
                                 continue 'frame;
                             }
                             #[cfg(not(debug_assertions))]
-                            FastExit::SlowOp(si) => Some(si),
+                            FastExit::SlowOp(si) => break Some(si),
                             // The threaded VM finishes fresh returns itself
                             // (`FastExit::FreshReturn`); `exec_fast` bails.
                             #[cfg(debug_assertions)]
@@ -1817,18 +2713,122 @@ impl State {
                                     ci -= 1;
                                     continue 'frame;
                                 }
-                                None => Some(si),
+                                None => break Some(si),
                             },
                             #[cfg(not(debug_assertions))]
-                            FastExit::FreshReturn => return Ok(()),
+                            FastExit::FreshReturn => {
+                                #[cfg(feature = "lib-coroutine")]
+                                if self.flat_resumes.len() > resume_base {
+                                    let nres = self.thread.top - 1;
+                                    ci = self.finish_flat_return_nres(nres)?;
+                                    continue 'frame;
+                                }
+                                return Ok(());
+                            }
+                            // The safe point of the Rust call (`precall_rust_fast`),
+                            // then the yield `op_yield` prepared (#161).
+                            #[cfg(not(debug_assertions))]
+                            FastExit::Yield(nres) => {
+                                #[cfg(test)]
+                                let gc_due = self.gc_stress
+                                    || self.gc_step_stress
+                                    || self.heap.should_collect()
+                                    || self.heap.memory_limit().is_some();
+                                #[cfg(not(test))]
+                                let gc_due = self.heap.should_collect()
+                                    || self.heap.memory_limit().is_some();
+                                if gc_due {
+                                    self.check_gc()?;
+                                }
+                                #[cfg(feature = "lib-coroutine")]
+                                if self.flat_resumes.len() > resume_base {
+                                    let nres = nres as usize;
+                                    self.thread.status = crate::value::ThreadStatus::Yield;
+                                    let flat =
+                                        self.flat_resumes.pop().expect("flat resume boundary");
+                                    let co = self.thread_ref;
+                                    let prev = self.resumers.pop().expect("resumer exists");
+                                    let outcome = self.heap.switch_thread_flat_yield(
+                                        co,
+                                        prev,
+                                        &mut self.thread,
+                                        &mut f,
+                                        nres,
+                                        flat.func as usize,
+                                        i32::from(flat.nresults),
+                                        flat.is_resume(),
+                                        self.max_lua_stack,
+                                    )?;
+                                    self.thread_ref = prev;
+                                    if outcome == crate::heap::FlatReturnOutcome::Done {
+                                        if flat.flags & (FLAT_TFOR | FLAT_FRAME_PUSHED) != 0 {
+                                            if flat.frame_pushed() {
+                                                self.thread.frames.pop();
+                                            }
+                                            if flat.is_tfor() {
+                                                self.thread.n_ccalls -= 1;
+                                            }
+                                        }
+                                        if self.heap.upval_epoch == f.uv_epoch {
+                                            cached_epoch = f.uv_epoch;
+                                        } else {
+                                            ci = flat.ci as usize;
+                                            continue 'frame;
+                                        }
+                                    } else {
+                                        self.finish_flat_return_slow(flat, co, nres, outcome)?;
+                                        ci = flat.ci as usize;
+                                        continue 'frame;
+                                    }
+                                } else {
+                                    if self.thread.frames.len() == 3 {
+                                        self.thread.parked = Some(f);
+                                    }
+                                    return Err(LuaError {
+                                        status: super::error::Status::Yield,
+                                    });
+                                }
+                                #[cfg(not(feature = "lib-coroutine"))]
+                                {
+                                    let _ = nres;
+                                    if self.thread.frames.len() == 3 {
+                                        self.thread.parked = Some(f);
+                                    }
+                                    return Err(LuaError {
+                                        status: super::error::Status::Yield,
+                                    });
+                                }
+                            }
+                            #[cfg(not(debug_assertions))]
+                            FastExit::Resume => break None,
                             #[cfg(not(debug_assertions))]
                             FastExit::WindowSwitch => {
                                 unreachable!("WindowSwitch is handled inside exec_threaded")
                             }
                         }
+                        #[cfg(all(not(debug_assertions), feature = "lib-coroutine"))]
+                        {
+                            if !self.interrupt.load(core::sync::atomic::Ordering::Relaxed) {
+                                exit = self.run_threaded_direct(&mut f);
+                                continue;
+                            }
+                            ci = f.ci;
+                            trap = true;
+                            break None;
+                        }
                     }
-                    None => None,
+                } else {
+                    None
                 };
+                #[cfg(not(feature = "opcode-stats"))]
+                if slow_i.is_none()
+                    && !trap
+                    && self.thread.hooks.mask == 0
+                    && f.base + 256 <= self.thread.stack.len()
+                    && self.heap.upval_epoch == f.uv_epoch
+                {
+                    continue;
+                }
                 #[cfg(feature = "opcode-stats")]
                 let slow_i: Option<u32> = None;
 
@@ -2020,9 +3020,13 @@ impl State {
                     op::Vararg => self.op_misc(&f, data, i, OpCode::Vararg, &mut trap),
                     op::GetVarg => self.op_misc(&f, data, i, OpCode::GetVarg, &mut trap),
                     op::ErrNNil => self.op_misc(&f, data, i, OpCode::ErrNNil, &mut trap),
-                    op::TForCall => self.op_misc(&f, data, i, OpCode::TForCall, &mut trap),
+                    op::TForCall => self.op_tforcall(&mut f, data, i, &mut trap),
                     op::Jmp => {
-                        f.pc = f.pc.wrapping_add_signed(arg_sj(i) as isize);
+                        let sj = arg_sj(i);
+                        f.pc = f.pc.wrapping_add_signed(sj as isize);
+                        if sj < 0 {
+                            self.grow_window_at_backjump(f.base);
+                        }
                         // Lets an interrupt stop a tight loop (`dojump`).
                         trap = self.hook_trap();
                         continue;
@@ -2102,6 +3106,8 @@ impl State {
                                                 f.proto = target_proto;
                                                 f.uv0 = uv0;
                                                 f.uv1 = uv1;
+                                                #[cfg(not(feature = "opcode-stats"))]
+                                                self.cache_closure(target_cl);
                                                 continue;
                                             }
                                         }
@@ -2111,6 +3117,8 @@ impl State {
                         }
                         if let Some(new) = self.precall(ra, arg_c(i) as i32 - 1)? {
                             ci = new; // a Lua function: run it in this loop
+                            #[cfg(not(feature = "opcode-stats"))]
+                            self.cache_frame_closure(ci);
                             continue 'frame;
                         }
                         if self.heap.upval_epoch != cached_epoch {
@@ -2119,24 +3127,56 @@ impl State {
                         trap = self.hook_trap(); // a Rust call; nothing else to do
                         continue;
                     }
-                    op::TailCall => match self.op_tailcall(&f, i)? {
-                        None => continue 'frame, // run the callee in this frame
-                        Some(true) => return Ok(()),
-                        Some(false) => {
-                            ci -= 1; // continue with the caller
-                            continue 'frame;
+                    op::TailCall => {
+                        let status = self.thread.frames[f.ci].status;
+                        match self.op_tailcall(&f, i)? {
+                            None => {
+                                #[cfg(not(feature = "opcode-stats"))]
+                                self.cache_frame_closure(ci);
+                                continue 'frame; // run the callee in this frame
+                            }
+                            Some(true) => return Ok(()),
+                            Some(false) => {
+                                ci -= 1; // continue with the caller
+                                if status & cist::TMRES != 0 {
+                                    self.finish_tm_return(ci)?;
+                                }
+                                if status & cist::PCALLED != 0 {
+                                    self.finish_pcall_frame(ci)?;
+                                    ci -= 1;
+                                }
+                                continue 'frame;
+                            }
                         }
-                    },
+                    }
                     op::Return | op::Return0 | op::Return1 => {
                         let op = match opcode {
                             op::Return0 => OpCode::Return0,
                             op::Return1 => OpCode::Return1,
                             _ => OpCode::Return,
                         };
+                        let status = self.thread.frames[f.ci].status;
                         if self.op_return(&f, i, op)? {
+                            #[cfg(all(
+                                not(debug_assertions),
+                                not(feature = "opcode-stats"),
+                                feature = "lib-coroutine"
+                            ))]
+                            if self.flat_resumes.len() > resume_base {
+                                let nres = self.thread.top - 1;
+                                ci = self.finish_flat_return_nres(nres)?;
+                                continue 'frame;
+                            }
                             return Ok(());
                         }
                         ci -= 1;
+                        if status & cist::TMRES != 0 {
+                            self.finish_tm_return(ci)?;
+                        }
+                        if status & cist::PCALLED != 0 {
+                            self.finish_pcall_frame(ci)?;
+                            ci -= 1;
+                        }
                         let caller_frame = &self.thread.frames[ci];
                         let caller_func = caller_frame.func;
                         let caller_pc = caller_frame.savedpc as usize;
@@ -2165,6 +3205,8 @@ impl State {
                                         f.proto = caller_proto;
                                         f.uv0 = uv0;
                                         f.uv1 = uv1;
+                                        #[cfg(not(feature = "opcode-stats"))]
+                                        self.cache_closure(caller_cl);
                                         continue;
                                     }
                                 }
@@ -2175,15 +3217,34 @@ impl State {
                     op::ForLoop => {
                         if self.op_forloop(f.base, i) {
                             f.pc -= arg_bx(i) as usize; // jump back
+                            self.grow_window_at_backjump(f.base);
                         }
                         trap = self.hook_trap(); // allows an interrupt to break the loop
                         continue;
                     }
                     op::ForPrep => self.op_forprep(&mut f, i, &mut trap),
-                    op::TForPrep => self.op_tforprep(&mut f, i, &mut trap),
+                    op::TForPrep => {
+                        self.op_tforprep(&mut f, i, &mut trap)?;
+                        // `goto l_tforcall`: no hook check for the `OP_TFORCALL`.
+                        // Without a line or count hook the check is invisible,
+                        // and the threaded interpreter runs the `OP_TFORCALL`
+                        // (Rust iterators without the slow path) and the
+                        // `OP_TFORLOOP` (with the `jit` backedge trap). Verified
+                        // binary chunks may jump elsewhere; then the next
+                        // instruction is fetched normally too.
+                        let i = code[f.pc];
+                        if !self.line_or_count_hooked() || (i & 0x7f) as u8 != op::TForCall {
+                            continue;
+                        }
+                        f.pc += 1;
+                        #[cfg(feature = "opcode-stats")]
+                        self.opcode_stats.record(OpCode::TForCall);
+                        self.op_tforcall(&mut f, data, i, &mut trap)
+                    }
                     op::TForLoop => {
                         if !self.reg(f.base, arg_a(i) + 3).is_nil() {
                             f.pc -= arg_bx(i) as usize; // continue the loop
+                            self.grow_window_at_backjump(f.base);
                         }
                         trap = self.hook_trap();
                         continue;
@@ -2277,11 +3338,14 @@ mod op32 {
 
 /// Reason the fast interpreter returned to [`State::execute`].
 #[cfg(not(feature = "opcode-stats"))]
+#[derive(Clone, Copy)]
 pub(super) enum FastExit {
     ReloadFrame,
     Trap,
     Stale,
     RustCall(u32, Gc<RustFunction>),
+    #[cfg(all(not(debug_assertions), feature = "lib-coroutine"))]
+    CoResume(u32, Gc<RustFunction>),
     TForRustCall(u32, Gc<RustFunction>),
     #[cfg(not(debug_assertions))]
     TailRustCall(u32),
@@ -2294,6 +3358,14 @@ pub(super) enum FastExit {
     /// results in place: `execute` is done.
     #[cfg(not(debug_assertions))]
     FreshReturn,
+    /// `coroutine.yield` (#161): its frame is pushed and its count of
+    /// yielded values carried directly; `execute` raises or delivers the yield.
+    #[cfg(not(debug_assertions))]
+    Yield(u32),
+    /// Not an exit: the pending state with which a resume starts the
+    /// frame the threaded interpreter parked at its yield (#161).
+    #[cfg(not(debug_assertions))]
+    Resume,
 }
 
 /// Tight, unhooked inner dispatch loop operating on a 256-slot `[Value; 256]`
@@ -2310,8 +3382,23 @@ pub(super) struct FastCtx<'a> {
     pub(super) thread_ref: Gc<Thread>,
     pub(super) interrupt: &'a AtomicBool,
     pub(super) proto_cache: &'a [Option<CachedProto>; PROTO_CACHE_SIZE],
+    pub(super) closure_cache: &'a [Option<CachedClosure>; CLOSURE_CACHE_SIZE],
     pub(super) fast_stack_limit: usize,
     pub(super) tm_index: (Gc<LuaString>, u32),
+    /// [`State::fast_fns`], the built-ins `OP_CALL` may run in place.
+    pub(super) fast_fns: &'a super::FastFns,
+    /// The running thread's `n_ccalls`, which a metamethod frame the
+    /// threaded interpreter pushes counts in (#150).
+    pub(super) n_ccalls: &'a mut u32,
+    /// The running thread's `tm_floor` (#150).
+    pub(super) tm_floor: &'a mut usize,
+    /// The running thread's message handler slot, which a protected call
+    /// the threaded interpreter pushes sets and restores (#159).
+    pub(super) errfunc: &'a mut usize,
+    /// The running thread's `nny`: `pcall` and `xpcall` run as frames of the
+    /// threaded interpreter only where it is not 0, where nothing can yield,
+    /// so that those frames never outlive a yield (#159).
+    pub(super) pcall_nny: u32,
     pub(super) tbc_empty: bool,
     pub(super) cont_empty: bool,
     pub(super) no_gc_stress: bool,
@@ -2535,18 +3622,47 @@ fn exec_fast(
     }
 
     macro_rules! fast_cond_jump {
-        ($code:expr, $pc:expr, $i:expr, $cond:expr) => {{
+        ($regs:expr, $code:expr, $pc:expr, $i:expr, $cond:expr) => {{
             if $cond != (($i & (1 << 15)) != 0) {
                 $pc += 1;
             } else {
                 let ni = $code[$pc];
                 let sj = arg_sj(ni);
                 $pc = $pc.wrapping_add_signed(sj as isize + 1);
-                if sj < 0 && ctx.interrupt.load(Ordering::Relaxed) {
-                    f.ci = ci;
-                    f.base = base;
-                    f.pc = $pc;
-                    return FastExit::Trap;
+                if sj < 0 {
+                    if ctx.interrupt.load(Ordering::Relaxed) {
+                        f.ci = ci;
+                        f.base = base;
+                        f.pc = $pc;
+                        return FastExit::Trap;
+                    }
+                    #[cfg(feature = "jit")]
+                    if !cur_data
+                        .hotloops
+                        .should_skip($pc, super::hotloop::BackedgeKind::Jump)
+                    {
+                        if let super::hotloop::ExecOutcome::JumpTo(target) =
+                            super::hotloop::unpack_outcome(super::hotloop::on_backedge(
+                                cur_data,
+                                super::hotloop::pack_kind_instr(
+                                    super::hotloop::BackedgeKind::Jump,
+                                    ni,
+                                ),
+                                $pc,
+                                $regs,
+                                heap,
+                                ctx.interrupt,
+                            ))
+                        {
+                            $pc = target;
+                            if ctx.interrupt.load(Ordering::Relaxed) {
+                                f.ci = ci;
+                                f.base = base;
+                                f.pc = $pc;
+                                return FastExit::Trap;
+                            }
+                        }
+                    }
                 }
             }
         }};
@@ -3469,16 +4585,45 @@ fn exec_fast(
                 op32::JMP => {
                     let sj = arg_sj(i);
                     pc = pc.wrapping_add_signed(sj as isize);
-                    if sj < 0 && ctx.interrupt.load(Ordering::Relaxed) {
-                        f.ci = ci;
-                        f.base = base;
-                        f.pc = pc;
-                        return FastExit::Trap;
+                    if sj < 0 {
+                        if ctx.interrupt.load(Ordering::Relaxed) {
+                            f.ci = ci;
+                            f.base = base;
+                            f.pc = pc;
+                            return FastExit::Trap;
+                        }
+                        #[cfg(feature = "jit")]
+                        if !cur_data
+                            .hotloops
+                            .should_skip(pc, super::hotloop::BackedgeKind::Jump)
+                        {
+                            if let super::hotloop::ExecOutcome::JumpTo(target) =
+                                super::hotloop::unpack_outcome(super::hotloop::on_backedge(
+                                    cur_data,
+                                    super::hotloop::pack_kind_instr(
+                                        super::hotloop::BackedgeKind::Jump,
+                                        i,
+                                    ),
+                                    pc,
+                                    regs,
+                                    heap,
+                                    ctx.interrupt,
+                                ))
+                            {
+                                pc = target;
+                                if ctx.interrupt.load(Ordering::Relaxed) {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Trap;
+                                }
+                            }
+                        }
                     }
                 }
                 op32::TEST => {
                     let cond = !is_false(regs[((i >> 7) & 0xff) as usize]);
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::TESTSET => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3488,7 +4633,7 @@ fn exec_fast(
                     if cond == ((i & (1 << 15)) != 0) {
                         regs[a] = rb;
                     }
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::EQI => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3498,7 +4643,7 @@ fn exec_fast(
                         Value::Float(x) => x == f64::from(im),
                         _ => false,
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::LTI => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3513,7 +4658,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::LEI => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3528,7 +4673,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::GTI => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3543,7 +4688,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::GEI => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3558,7 +4703,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::LT => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3573,7 +4718,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::LE => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3588,7 +4733,7 @@ fn exec_fast(
                             return FastExit::SlowOp(i);
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::EQ => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3616,7 +4761,7 @@ fn exec_fast(
                         (Value::LightUserdata(x), Value::LightUserdata(y)) => x == y,
                         _ => false,
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::EQK => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3630,7 +4775,7 @@ fn exec_fast(
                             return FastExit::Stale;
                         }
                     };
-                    fast_cond_jump!(code, pc, i, cond);
+                    fast_cond_jump!(regs, code, pc, i, cond);
                 }
                 op32::FORLOOP => {
                     let a = ((i >> 7) & 0xff) as usize;
@@ -3646,6 +4791,43 @@ fn exec_fast(
                                         f.base = base;
                                         f.pc = pc;
                                         return FastExit::Trap;
+                                    }
+                                    #[cfg(feature = "jit")]
+                                    if !cur_data
+                                        .hotloops
+                                        .should_skip(pc, super::hotloop::BackedgeKind::ForInt)
+                                    {
+                                        let env = super::hotloop::BackedgeEnv {
+                                            cl: f.cl,
+                                            uv0: f.uv0,
+                                            uv1: f.uv1,
+                                            thread_ref: ctx.thread_ref,
+                                            below,
+                                        };
+                                        if let super::hotloop::ExecOutcome::JumpTo(dst) =
+                                            super::hotloop::unpack_outcome(
+                                                super::hotloop::on_backedge_with_env(
+                                                    cur_data,
+                                                    super::hotloop::pack_kind_instr(
+                                                        super::hotloop::BackedgeKind::ForInt,
+                                                        i,
+                                                    ),
+                                                    pc,
+                                                    regs,
+                                                    heap,
+                                                    ctx.interrupt,
+                                                    Some(&env),
+                                                ),
+                                            )
+                                        {
+                                            pc = dst;
+                                            if ctx.interrupt.load(Ordering::Relaxed) {
+                                                f.ci = ci;
+                                                f.base = base;
+                                                f.pc = pc;
+                                                return FastExit::Trap;
+                                            }
+                                        }
                                     }
                                 }
                                 continue;
@@ -3664,6 +4846,35 @@ fn exec_fast(
                                         f.base = base;
                                         f.pc = pc;
                                         return FastExit::Trap;
+                                    }
+                                    #[cfg(feature = "jit")]
+                                    if !cur_data
+                                        .hotloops
+                                        .should_skip(pc, super::hotloop::BackedgeKind::ForFloat)
+                                    {
+                                        if let super::hotloop::ExecOutcome::JumpTo(dst) =
+                                            super::hotloop::unpack_outcome(
+                                                super::hotloop::on_backedge(
+                                                    cur_data,
+                                                    super::hotloop::pack_kind_instr(
+                                                        super::hotloop::BackedgeKind::ForFloat,
+                                                        i,
+                                                    ),
+                                                    pc,
+                                                    regs,
+                                                    heap,
+                                                    ctx.interrupt,
+                                                ),
+                                            )
+                                        {
+                                            pc = dst;
+                                            if ctx.interrupt.load(Ordering::Relaxed) {
+                                                f.ci = ci;
+                                                f.base = base;
+                                                f.pc = pc;
+                                                return FastExit::Trap;
+                                            }
+                                        }
                                     }
                                 }
                                 continue;
@@ -3705,6 +4916,43 @@ fn exec_fast(
                                 f.pc = pc;
                                 return FastExit::Trap;
                             }
+                            #[cfg(feature = "jit")]
+                            if !cur_data
+                                .hotloops
+                                .should_skip(pc, super::hotloop::BackedgeKind::TFor)
+                            {
+                                let env = super::hotloop::BackedgeEnv {
+                                    cl: f.cl,
+                                    uv0: f.uv0,
+                                    uv1: f.uv1,
+                                    thread_ref: ctx.thread_ref,
+                                    below,
+                                };
+                                if let super::hotloop::ExecOutcome::JumpTo(dst) =
+                                    super::hotloop::unpack_outcome(
+                                        super::hotloop::on_backedge_with_env(
+                                            cur_data,
+                                            super::hotloop::pack_kind_instr(
+                                                super::hotloop::BackedgeKind::TFor,
+                                                i,
+                                            ),
+                                            pc,
+                                            regs,
+                                            heap,
+                                            ctx.interrupt,
+                                            Some(&env),
+                                        ),
+                                    )
+                                {
+                                    pc = dst;
+                                }
+                                if ctx.interrupt.load(Ordering::Relaxed) {
+                                    f.ci = ci;
+                                    f.base = base;
+                                    f.pc = pc;
+                                    return FastExit::Trap;
+                                }
+                            }
                         }
                         continue;
                     }
@@ -3720,9 +4968,7 @@ fn exec_fast(
                         if b > 0 {
                             b = 1 << (b - 1);
                         }
-                        let est = core::mem::size_of::<Table>()
-                            + c * core::mem::size_of::<Value>()
-                            + b * 32;
+                        let est = Table::newtable_bytes(c, b);
                         // No collection due and room under the memory limit:
                         // the slow path's `check_memory`/`check_gc` would
                         // both pass (#111).
@@ -3858,6 +5104,18 @@ fn exec_fast(
                                 }
                             }
                             Value::RustFunction(rh) => {
+                                if let Some(kind) = fast_fn_of(ctx.fast_fns, rh) {
+                                    if call_fast_op(
+                                        heap,
+                                        ctx.fast_fns,
+                                        kind,
+                                        regs,
+                                        i,
+                                        ctx.no_gc_stress,
+                                    ) {
+                                        continue;
+                                    }
+                                }
                                 f.ci = ci;
                                 f.base = base;
                                 f.pc = pc;
@@ -4071,17 +5329,109 @@ fn exec_fast(
     }
 }
 
+/// Runs the built-in `kind` on `args` in place (#149, #151): `Some(result)` in
+/// its common case, `None` when the general call must run it (a missing or
+/// wrongly typed argument, a table that already has a metatable, a collector
+/// step due or memory limit reached for `coroutine.create`/`wrap`, a stale
+/// handle). None calls Lua or yields, so a call frame and hooks (which keep
+/// the fast interpreters off) are not needed.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline(always)]
+pub(super) fn call_fast(
+    heap: &mut Heap,
+    type_names: &[Gc<LuaString>; 8],
+    kind: FastFn,
+    args: &[Value],
+    no_gc_stress: bool,
+) -> Option<Value> {
+    match (kind, args) {
+        (FastFn::Type, [v, ..]) => Some(Value::String(type_names[v.type_index()])),
+        (FastFn::RawEqual, [a, b, ..]) => heap.raw_equal(*a, *b).ok().map(Value::Boolean),
+        (FastFn::RawLen, [Value::Table(t), ..]) => heap.table_len(*t).ok().map(Value::Integer),
+        (FastFn::RawLen, [Value::String(s), ..]) => {
+            let len = heap.get(*s).ok()?.len();
+            Some(Value::Integer(i64::try_from(len).unwrap_or(i64::MAX)))
+        }
+        (FastFn::RawGet, [Value::Table(t), key, ..]) => heap.table_get(*t, *key).ok(),
+        (FastFn::SetMetatable, [Value::Table(t), Value::Table(mt), ..]) => {
+            if heap.get(*t).ok()?.metatable().is_some() {
+                return None;
+            }
+            heap.set_metatable_table(*t, Some(*mt)).ok()?;
+            heap.check_finalizer(GcRef::Table(*t), Some(*mt));
+            Some(Value::Table(*t))
+        }
+        #[cfg(feature = "lib-coroutine")]
+        (FastFn::CoCreate | FastFn::CoWrap, [f, ..]) => {
+            super::corolib::call_fast(heap, kind, *f, no_gc_stress)
+        }
+        #[cfg(feature = "lib-math")]
+        (FastFn::Sqrt | FastFn::Abs | FastFn::Floor | FastFn::Ceil, [v, ..]) => {
+            super::mathlib::call_fast(kind, *v)
+        }
+        _ => {
+            let _ = no_gc_stress;
+            None
+        }
+    }
+}
+
+/// The built-in `rh` is, if `OP_CALL` may run it in place.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline(always)]
+pub(super) fn fast_fn_of(fast_fns: &super::FastFns, rh: Gc<RustFunction>) -> Option<FastFn> {
+    match fast_fns.slots.get(rh.index() as usize) {
+        Some(Some((h, kind))) if *h == rh => Some(*kind),
+        _ => None,
+    }
+}
+
+/// Runs `OP_CALL` `i` (`A B C`, `B != 0`, `C != 0`) of a built-in in place
+/// on the register window: [`call_fast`] on the arguments, then the
+/// results into `R[A]..R[A+C-2]`. `false` leaves everything unchanged.
+#[cfg(not(feature = "opcode-stats"))]
+#[inline]
+pub(super) fn call_fast_op(
+    heap: &mut Heap,
+    fast_fns: &super::FastFns,
+    kind: FastFn,
+    regs: &mut [Value; 256],
+    i: u32,
+    no_gc_stress: bool,
+) -> bool {
+    let a = ((i >> 7) & 0xff) as usize;
+    let b = ((i >> 16) & 0xff) as usize;
+    let c = (i >> 24) as usize;
+    if c == 0 || b == 0 || a + b.max(c - 1) > 256 {
+        return false;
+    }
+    let Some(v) = call_fast(
+        heap,
+        &fast_fns.type_names,
+        kind,
+        &regs[a + 1..a + b],
+        no_gc_stress,
+    ) else {
+        return false;
+    };
+    if c >= 2 {
+        regs[a] = v;
+        regs[a + 1..a + c - 1].fill(Value::Nil);
+    }
+    true
+}
+
 /// The running frame, as the opcode methods need it.
 #[derive(Debug, Clone, Copy)]
-pub(super) struct Frame {
+pub(crate) struct Frame {
     /// The frame's index.
     pub(super) ci: usize,
     /// The first register.
-    pub(super) base: usize,
+    pub(crate) base: usize,
     /// The next instruction index (`savedpc`).
     pub(super) pc: usize,
     /// The running closure.
-    pub(super) cl: Gc<LuaFunction>,
+    pub(crate) cl: Gc<LuaFunction>,
     /// The running prototype (cache key in `proto_cache`).
     pub(super) proto: Gc<LuaProto>,
     /// Cached `upvals[0]` of `cl`.
@@ -4089,5 +5439,70 @@ pub(super) struct Frame {
     /// Cached `upvals[1]` of `cl`.
     pub(super) uv1: Option<Gc<Upvalue>>,
     /// The value of `Heap::upval_epoch` for which `uv0` and `uv1` are valid.
-    pub(super) uv_epoch: u32,
+    pub(crate) uv_epoch: u32,
+}
+
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+const FLAT_RESUME: u8 = 1;
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+const FLAT_TFOR: u8 = 2;
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+const FLAT_FRAME_PUSHED: u8 = 4;
+
+/// Resume boundary pushed onto [`State::flat_resumes`](super::State::flat_resumes)
+/// when [`State::execute_from`] switches directly into a coroutine (#162).
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+#[derive(Debug, Clone, Copy)]
+pub(crate) struct FlatResume {
+    /// Call's function slot in the resumer's stack (`ra` for `OP_CALL`,
+    /// `ra + 3` for `OP_TFORCALL`).
+    pub(crate) func: u32,
+    /// Resumer's Lua frame index.
+    pub(crate) ci: u32,
+    /// Index of the resumer in [`State::resumers`](super::State::resumers)
+    /// (for lazy `CallInfo::rust` materialization in `dblib`).
+    pub(crate) resumer_idx: u32,
+    /// Wanted results (`arg_c - 1` for `OP_CALL`, `arg_c` for `OP_TFORCALL`;
+    /// `-1` for `MULTRET`).
+    pub(crate) nresults: i16,
+    /// Bit flags: `FLAT_RESUME`, `FLAT_TFOR`, `FLAT_FRAME_PUSHED`.
+    pub(crate) flags: u8,
+}
+
+#[cfg(all(
+    not(debug_assertions),
+    not(feature = "opcode-stats"),
+    feature = "lib-coroutine"
+))]
+impl FlatResume {
+    #[inline(always)]
+    pub(crate) fn is_resume(self) -> bool {
+        self.flags & FLAT_RESUME != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn is_tfor(self) -> bool {
+        self.flags & FLAT_TFOR != 0
+    }
+
+    #[inline(always)]
+    pub(crate) fn frame_pushed(self) -> bool {
+        self.flags & FLAT_FRAME_PUSHED != 0
+    }
 }

@@ -7,6 +7,405 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- `docs/luallaby/` compares rust-lua with luallaby 0.1.0, another Lua interpreter in Rust: a
+  benchmark chart and table (rust-lua runs the `bench/` workloads both finish 17x faster on the
+  geometric mean), drawn by `docs/luallaby/chart.py` from the `cargo xtask bench` reports in
+  `docs/luallaby/data/`, and the results of the official Lua 5.5.1 test suite
+  (`docs/luallaby/compatibility.md`: rust-lua passes 31 files, luallaby 5, Lua 5.4.9 6).
+
+## [2.1.0] - 2026-12-16
+
+A feature and performance release. The new opt-in `jit` Cargo feature adds a hot-loop tier in safe
+Rust: numeric `for` loops with arithmetic or table-array bodies (nested ones folded into one pass),
+`while` and `repeat ... until` loops, and generic `for` loops over `ipairs`, `pairs` and `next` on
+plain tables run as specialized kernels with Lua 5.5's exact integer and float semantics, and hand
+back to the interpreter on anything else. `rust-lua --tui` opens a full-screen interface with an
+editor, an output pane, an inspector of the globals and a `stdin>` prompt (the `rust-lua-cli`
+feature `tui`, on by default). In the embedding API, `Value` now represents threads and light
+userdata (`Value::Thread`, `Thread`, `Value::LightUserdata`), so `Table::next` and `Table::pairs`
+see every entry.
+
+The default build runs the `bench/` workloads in 9% less time than 2.0.3, at **0.95x** the time of
+the reference Lua 5.5.1 on the geometric mean (2.0.3: 1.03x), and at **0.90x** with `jit`.
+Protected calls, metamethods, common built-ins and coroutine switches now run inside the threaded
+interpreter, and table arrays take nine bytes per slot instead of 16. There are no breaking API
+changes, and the official Lua 5.5.1 test suite passes with and without `jit`. The library still
+needs Rust 1.85 and now depends on `zerocopy` 0.8; the CLI needs Rust 1.88.
+
+### Speed comparison
+
+Median wall-clock time of 5 runs after 1 warm-up run (`cargo xtask bench`, `bench/*.lua`, x86_64
+Linux, one pinned CPU, every function aligned to 64 bytes; Lua 5.5.1 is the distribution's
+`lua5.5`), the three builds back to back. The Lua 5.5.1 column is the mean of the reference's
+medians in the three runs; the ratios are those of each run. 2.0.3 has no `callbacks` or
+`coroutine_loops` workload, so the geometric means cover the other 13. Lower is better.
+
+| Workload | Lua 5.5.1 | rust-lua 2.0.3 | rust-lua 2.1.0 | 2.1.0 `jit` | 2.0.3 / Lua | 2.1.0 / Lua | `jit` / Lua |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| `binarytrees` | 0.961 s | 0.949 s | 0.952 s | 0.951 s | 0.97x | 1.00x | 1.00x |
+| `callbacks` | 0.368 s | — | 0.498 s | 0.499 s | — | 1.35x | 1.35x |
+| `closures` | 0.349 s | 0.482 s | 0.394 s | 0.391 s | 1.38x | 1.12x | 1.12x |
+| `compile` | 0.582 s | 0.526 s | 0.527 s | 0.526 s | 0.90x | 0.90x | 0.90x |
+| `coroutine_loops` | 0.790 s | — | 0.647 s | 0.528 s | — | 0.82x | 0.67x |
+| `coroutines` | 0.541 s | 0.680 s | 0.566 s | 0.577 s | 1.26x | 1.04x | 1.07x |
+| `fib` | 0.601 s | 0.746 s | 0.758 s | 0.762 s | 1.24x | 1.26x | 1.27x |
+| `gc` | 0.877 s | 0.511 s | 0.494 s | 0.478 s | 0.59x | 0.56x | 0.54x |
+| `loops` | 1.485 s | 1.206 s | 1.173 s | 0.824 s | 0.81x | 0.79x | 0.56x |
+| `methods` | 0.751 s | 0.894 s | 0.676 s | 0.689 s | 1.17x | 0.91x | 0.93x |
+| `nbody` | 1.087 s | 1.187 s | 1.001 s | 1.004 s | 1.08x | 0.96x | 0.89x |
+| `sort` | 0.770 s | 1.158 s | 0.905 s | 0.920 s | 1.50x | 1.18x | 1.20x |
+| `spectralnorm` | 1.089 s | 1.455 s | 1.439 s | 1.401 s | 1.34x | 1.33x | 1.28x |
+| `strings` | 0.601 s | 0.479 s | 0.464 s | 0.460 s | 0.80x | 0.77x | 0.76x |
+| `tables` | 0.413 s | 0.336 s | 0.324 s | 0.243 s | 0.81x | 0.79x | 0.59x |
+| **Geometric mean** (13 shared) | | | | | **1.03x** | **0.95x** | **0.90x** |
+
+### Added
+
+- Experimental opt-in integer loop reduction in safe Rust (`jit`), with a reproducible hot-loop
+  and startup comparison (#117, #120).
+- Representative hot-loop benchmark suite in `bench/jit/` (12 Lua 5.1/5.5 workloads covering
+  numeric `for` integer/float/array loops, `while`/`repeat`, and generic `for` over `ipairs`,
+  `pairs` and `next`), the `cargo xtask bench-jit` harness replacing `bench/jit/compare.py`, and
+  the baseline timings, 50%-of-LuaJIT gates and opcode histograms in `docs/hot-loops.md` (#121).
+- Hot-loop tier framework in `vm/hotloop/` behind `jit`: per-loop hotness counting (`HOT_THRESHOLD`
+  = 64), per-prototype positive and negative recognition cache (`ProtoLoopCache` on `ProtoData`,
+  accounted in `heap_bytes`), register-IR `LoopKernel` representation and `execute_kernel` executor
+  with a documented and tested side-exit contract, backedge hooks for integer/float `FORLOOP`,
+  `TFORLOOP` and backward `JMP` (`while`/`repeat`) in both `threaded.rs` and `execute.rs`, stub
+  recognizer modules (`arith.rs`, `array.rs`, `whileloop.rs`, `generic.rs`) for follow-up loop
+  shapes, the `lua-tests:jit` CI job (`cargo xtask lua-tests --features jit`), and `jit` builds in
+  `cargo xtask ci no-std` on host and `riscv32imc-unknown-none-elf` (#122).
+- Arithmetic numeric `for` loop acceleration in `vm/hotloop/arith.rs` behind `jit`: recognizes
+  straight-line integer and float `for` loop bodies built from `MOVE`, `LOADI`, `LOADF`, numeric
+  `LOADK`, `ADD`/`SUB`/`MUL`/`DIV`/`IDIV`/`MOD`/`POW`/`UNM`, `*I`/`*K` forms, bitwise and shift
+  ops (`BAND*`/`BOR*`/`BXOR*`/`SHL`/`SHR`/`SHLI`/`SHRI`/`BNOT`) and their `MMBIN*` companions;
+  executes unboxed `i64`/`f64` plans with exact wrapping integer semantics, bit-identical IEEE 754
+  float semantics (no reassociation, no FMA), atomic side exits on type mismatches, integer `//0` /
+  `%0`, float-to-integer failures and interrupts, plus differential VM tests and benchmarks in
+  `docs/hot-loops.md` (#127).
+- Table-array numeric `for` loop acceleration in `vm/hotloop/array.rs` behind `jit`: recognizes
+  straight-line integer `for` bodies combining arithmetic/bitwise ops with `GETI`, `SETI`,
+  `GETTABLE`/`SETTABLE` (integer key register), `GETUPVAL`/`MOVE` of tables, and `LEN` of
+  loop-invariant tables; enforces metatable (`__index`/`__newindex`/`__len`), array-bounds, and
+  non-nil-write guards with whole-iteration commit (chunk validation and stack-local undo-log
+  rollback) and `luaC_barrierback` write barriers in both incremental and generational GC modes;
+  adds contiguous fast paths (`ReadSum`, `ConstFill`, `AffineFill`, `AffineRmw`) plus differential
+  VM tests and benchmarks in `docs/hot-loops.md` (#123).
+- `while` and `repeat ... until` loop acceleration in `vm/hotloop/whileloop.rs` behind `jit`:
+  recognizes single-entry backward-`JMP` loops (including conditional `repeat ... until`
+  backedges, `break`, `goto continue`, and jump-threaded branches to the same loop header) with
+  #127 arithmetic/bitwise bodies and `LT`/`LE`/`EQ`/`LTI`/`LEI`/`GTI`/`GEI`/`EQI`/`EQK`/`TEST`
+  conditions; preserves exact Lua 5.5 integer/float/NaN comparison semantics (`num_lt`/`num_le`/
+  `num_eq`, `l_intfitsf`) and exact exit/resume PC across counted integer affine closed form,
+  native modular linear recurrence with exact constant-divisor reduction, and a monomorphic
+  basic-block CFG executor with snapshot/rollback, plus unit tests, differential VM tests, and
+  benchmarks in `docs/hot-loops.md` (#124).
+- Generic `for` loop acceleration in `vm/hotloop/generic.rs` behind `jit`: loops over the base
+  library's `ipairs` iterator and `next` (identified by handle identity, so `__pairs` and custom
+  iterators are never accelerated) on plain tables run in batches over the array part and the
+  hash part in exact `luaH_next` order, with #127/#123 bodies, `luaC_barrierback` writes, and
+  side exits on metatables, `nil` writes, inserts into the traversed table and invalid keys;
+  compiled loops whose entry guard rejects 64 times in a row (such as a generic `for` over a
+  coroutine generator) are demoted to the negative cache. Includes differential VM tests and
+  benchmarks in `docs/hot-loops.md` (#125).
+- Random differential testing of the `jit` tier (`vm/tests/hotloop_fuzz.rs`): generated programs
+  covering every accelerated loop shape run with the tier off and on and must agree, with a
+  fixed-seed subset in `cargo xtask ci test` and a long run that also compares with `lua5.5`;
+  `cargo xtask ci test` runs all library tests with `jit` (debug and threaded release) and
+  `cargo xtask ci clippy` lints it (`clippy-jit`); the final LuaJIT/PUC-Lua comparison, binary
+  sizes and a recommendation on enabling `jit` by default are in `docs/hot-loops.md` (#126).
+- `cargo xtask bench --features <list>` benchmarks `rust-lua` built with Cargo features (such as
+  `jit`) and records them in both reports; `cargo xtask bench-chart --jit <json>` adds a third bar
+  per workload for such a `jit` report. The README chart and a new table compare the default and
+  `jit` builds with Lua 5.5.1 and v2.0.3 (default 1.05x, `jit` 1.00x geometric mean).
+- Nested-loop folding in `vm/hotloop/nested.rs` behind `jit`: an integer numeric `for` whose body
+  sets up one inner integer `for` over a table array part runs its remaining passes at once, in
+  closed form, at the end of its first pass. Overwriting fills run only the last pass, integer
+  `t[i] = t[i] * m + c` passes compose to one affine map per element, and integer sums become
+  `acc + P * sum`, all exact in wrapping integer arithmetic. Floats, holes, metatables with
+  `__index`/`__newindex`, keys outside the array part and inner ranges above 2^20 elements run
+  pass by pass. `bench/jit/array_write`, `array_rmw` and `array_read` drop from 11.1, 9.8 and
+  12.0 ms to about 4 ms (#139).
+- Bare-metal `no_std` target coverage and QEMU verification (#98):
+  - `cargo xtask ci no-std` and the `build:no-std` CI job now also build
+    `riscv32imac-unknown-none-elf` and `thumbv7em-none-eabihf`.
+  - Standalone bare-metal smoke firmware crate `examples/qemu-riscv32/` (excluded from the
+    workspace) targeting `riscv32imc-unknown-none-elf` within a 400 KiB RAM budget under
+    `qemu-system-riscv32 -machine virt -bios none -nographic`, verifying `set_stdout` output
+    against embedded `lua5.5` results (64-bit integer keys above `2^32`, `string.pack`, integer
+    wraparound, `%.14g` formatting, `libm` math, coroutines, GC cycles, `pcall`, `goto`, and
+    to-be-closed variables), catching `C stack overflow` and `not enough memory` under configured
+    limits with a counting allocator, and checking the stack high-water mark.
+  - `cargo xtask ci qemu` (with a 60 s timeout and JUnit report `target/junit/qemu.xml`) and the
+    required `test:qemu` GitLab CI job.
+  - `docs/embedded.md` documenting bare-metal targets, allocator setup, the
+    `unsafe-assume-single-core` assumption, measured flash and RAM (all libraries and minimal),
+    release stack bytes per C-call level (~720–800 B), and the measured margin between
+    `Lua::used_memory()` and true heap peaks (~1.9x at rest, up to ~2.0x under growth spikes),
+    also noted in the `LuaBuilder::memory_limit` / `Lua::used_memory` / `ErrorKind::Memory` docs.
+- `rust-lua --tui [options] [script [args]]` and the `rust-lua-cli` Cargo feature `tui` (on by
+  default; ratatui 0.30.2 and crossterm 0.29), the groundwork for a full-screen interface (#18).
+  `--tui` must be the first argument; the rest of the command line is parsed as for `lua`.
+  The libraries, `LUA_INIT`, `-e`/`-l`/`-W` and the script then run inside the interface, which
+  shows an error there and stays interactive. Until the interface itself lands (#67), it does
+  this on the plain REPL. Without a terminal on standard input and output, `--tui` fails with
+  `rust-lua: --tui needs a terminal`. A binary built without `tui` rejects it with the usage
+  message and `built without TUI support`. `cargo xtask ci no-std` also builds `rust-lua-cli`
+  without default features, and `cargo xtask ci test` also runs its tests that way (#65).
+- A tolerant Lua 5.5 syntax highlighter in the CLI (`crates/rust-lua-cli/src/highlight.rs`) for the
+  coming full-screen TUI: it splits possibly incomplete source into keyword, string, long string,
+  number, comment, operator, identifier, standard global and error ranges, follows the reference
+  lexer's rules for numerals, long brackets and escapes, and never fails on unterminated or
+  malformed input (#66).
+- The full-screen TUI shell behind `rust-lua --tui` (`crates/rust-lua-cli/src/tui/`): alternate
+  screen and raw mode with a restore guard and panic hook, a layout with editor, output pane,
+  inspector placeholder and help bar, a multi-line editor with highlighting, `_PROMPT`/`_PROMPT2`
+  gutters, history navigation and the shared history file, a scrollable output pane capturing
+  standard output and error, evaluation through the shared REPL core with a "running…" indicator,
+  an input thread that turns Ctrl-C into an interrupt while code runs and clears the editor when
+  idle, Ctrl-D to quit, focus keys F1/F2/F3/Esc and Ctrl-L to clear output. Tests drive the state
+  machine and render into ratatui's `TestBackend`; README documents the key bindings (#67).
+- The TUI inspector pane (#18): globals sorted by name with type and short raw previews computed
+  without running Lua (`__tostring`/`__index` are never called), one-level table expansion with
+  cycles marked as already open and a 500-entry cap with a `… N more` row, the traceback of the
+  last error below the globals cleared by the next successful evaluation, `F3` focus with
+  `Up`/`Down`/`PageUp`/`PageDown` navigation, `Enter`/`Right`/`Left` expansion and a `/` substring
+  filter; `TestBackend` tests cover previews, expansion, cycles, the cap and the traceback. The
+  public `Value` now represents Lua threads (`Value::Thread`/`Thread`) and light userdata
+  (`Value::LightUserdata`), so `Table::next` and `Table::pairs` traverse every table entry (#68).
+- The TUI `stdin>` prompt for `io.read`, `io.stdin:read`, `io.lines()` and `debug.debug`
+  (`crates/rust-lua-cli/src/tui/stdin.rs`): through `Lua::set_stdin`, the editor switches to a
+  distinct `stdin> ` prompt without highlighting and a help-bar hint; Enter delivers the line
+  plus `\n`, Ctrl-D delivers EOF, Ctrl-C interrupts the running chunk, the typed line is echoed
+  into the output pane, and stdin lines are not added to the history. Tests drive `io.read`,
+  `io.lines()`, `debug.debug` and Ctrl-C with synthetic input events (#69).
+
+### Changed
+
+- `docs/performance.md` has a "Per-operation costs against Lua 5.5.1" section: where the gap of
+  `sort`, `closures`, `coroutines`, `methods` and `fib` stood when the parity work closed, per
+  operation and in wall clock, with the issue behind each row and the blockers that remain (#147).
+- Reduced the `jit` build's extra instructions on code without compiled hot loops: merged
+  `ProtoLoopCache`'s `all_negative` and `in_sealed` flags into a single `quiet` byte with an
+  out-of-line `HOTLOOP_WATCH` helper on `exec_threaded` entry, added a dedicated `skip_tfor` check
+  for `op_tforloop`, moved `classify_backedges`'s scan loop out of line from `execute_from`, fixed
+  the `cache_misses` bail condition in `op_call_other`/`op_tailcall_slow`/`finish_return_miss` so
+  ephemeral closures stay inside `exec_threaded` instead of bailing on GC-cleared slots, and split
+  `op_call_other_miss` out of `op_call_other`. Fixed-seed `jit`/`default` ratios drop on
+  `coroutines` (1.0249× → 1.0046×), `closures` (1.0152× → 1.0085×, with both builds ~5% fewer
+  instructions), `callbacks` (1.0128× → 1.0094×), `sort` (1.0079× → 1.0061×), `methods` (1.0036× →
+  1.0029×), and `strings` (1.0019× → 1.0001×), with no regressions on `bench/*.lua` or
+  `bench/jit/*.lua` (`docs/hot-loops.md`) (#160).
+- Coroutine creation is cheaper in the threaded interpreter and the garbage collector:
+  `coroutine.create` and `coroutine.wrap` run in place as fast built-ins (`FastFn::CoCreate`,
+  `FastFn::CoWrap`) when no collector step is due and the memory limit has room, and permanent
+  state strings (`__mode`, `__gc`, metamethod names, type names and the memory-error message) are
+  now fixed objects (`Color::Fixed`, `Heap::fix_string`, `luaC_fix`) that collections neither
+  re-mark nor sweep. Short-lived `coroutine.wrap(f)(i)` drops from 3,777 to 3,276 instructions per
+  iteration (−13.3%), `coroutine.create(f)` + `resume` from 3,584 to 3,163 (−11.7%),
+  `Heap::mark_roots` self cost per step from 1,421 to 329 instructions (−77%), and `bench/gc.lua`
+  runs 4.0% fewer instructions (#151).
+- Non-emergency collections now shrink the stacks of suspended coroutines during the atomic
+  traversal (`traversethread` → `luaD_shrinkstack`), in both incremental and generational modes,
+  once a coroutine has not run for a whole cycle (a thread that ran since the previous atomic phase
+  keeps its stack once, so the resumer and an active generator don't regrow their register window
+  after every collection), and a `coroutine.yield` frame without a continuation drops its unused
+  `LUA_MINSTACK` headroom while suspended. The running thread keeps its 264-slot register window,
+  and a resumed coroutine regrows the window when it next needs it. Measured with
+  `collectgarbage("count")` after two full collections over 10,000 suspended coroutines, a
+  100-iteration loop drops from 44,397 KiB to 10,804 KiB, within 6.1% of the 10,179 KiB
+  short-function case (`lua5.5`: 10,944 KiB) (#154).
+- Coroutine switches take shortcuts in the threaded interpreter (#161): `coroutine.yield` called
+  in a coroutine that may yield ends the run without calling the Rust function, and the next resume
+  starts from the frame parked at the yield instead of loading it. A `coroutine.wrap` round trip
+  costs 1,374 instructions (was 1,453, Lua 5.5.1 821), a resume/yield round trip 1,649 (was 1,726,
+  Lua 5.5.1 1,113), and `bench/coroutines.lua` runs 4% fewer instructions; a coroutine that never
+  yields costs 12 more. The rest of the gap needs thread switches inside one run of the threaded
+  interpreter (`docs/performance.md`). `cargo xtask ci test` now also runs the coroutine tests in
+  its release runs.
+- `pcall` and `xpcall` of a Lua function run inside the threaded interpreter as frames of its own
+  where nothing can yield (#159), and an error goes back to such a frame without leaving it:
+  `pcall(f, i)` costs 606 instructions per iteration (was 906, Lua 5.5.1 633), `xpcall(f, h, i)` 642
+  (was 998, Lua 5.5.1 677), and the same `pcall` with an error every third call 1,292 (was 1,661,
+  Lua 5.5.1 1,579). An error caught in a loop no longer shrinks the stack below the window of the
+  loop's next call, which was grown back on every error. `bench/callbacks.lua` runs 4% fewer
+  instructions and `bench/closures.lua` 3%; Rust-to-Lua calls cost a few instructions more
+  (`sort` +1.1%, `coroutines` +0.9%). `cargo xtask ci test` now also runs the tests of the
+  built-ins, metamethods and protected calls that the threaded interpreter runs in place in its
+  release runs.
+- `==` against a constant and `#` decide their common cases in the threaded interpreter without
+  calling another function (#156): a comparison with a number, `nil`, a boolean or the same string
+  costs 43 instructions (was 96, Lua 5.5.1 59), `#t` on an array whose border is at its length hint
+  or one append past it 62 (was 113, Lua 5.5.1 102), `#s` 43 (was 53), and `t[#t + 1] = v` runs 17%
+  fewer instructions per element. `t[2] = v` (a constant integer key) costs 53 instructions (was
+  58). `bench/gc.lua` runs 2% fewer instructions and no workload runs more. Why the other hot
+  handlers still save registers is in `docs/performance.md`.
+- `type`, `rawequal`, `rawlen`, `rawget`, `setmetatable` on a table without a metatable and
+  `math.sqrt`/`abs`/`floor`/`ceil` run inside the threaded interpreter without a call frame when
+  their arguments are the common case (#149): `type(i)` costs 221 instructions per call (was 655,
+  Lua 5.5.1 258) and `setmetatable({}, mt)` 316 (was 593, Lua 5.5.1 333); `nbody` runs 7% fewer
+  instructions. Any other argument takes the general call, which reports errors as before. Setting
+  a metatable tests the table's color before the write barrier, as `luaC_objbarrier` does.
+- With `jit`, a numeric `for` loop over table array parts that matches none of the hot-loop tier's
+  specialized plans (sums, fills, read-modify-writes) is no longer compiled to its general IR,
+  which ran every measured loop shape 1-12% slower than the threaded interpreter (#157); such loops
+  now cost what they cost without `jit`. The fill in `bench/sort.lua` went from 240 to 216
+  instructions per element (default build: 215), and `tables` runs 1.7% fewer instructions. The
+  general IR, still the fallback of the specialized plans, saves only the registers a side exit
+  must restore instead of all of them on every iteration.
+- With `jit`, a hot loop whose compiled kernel stops before completing an iteration (its body
+  reaches a metamethod) backs off instead of running the kernel again at every backedge (#158):
+  after 64 such runs in a row it turns negative and is tried again after 16 later runs of it,
+  doubling with each back-off. A loop calling a Lua `__index` ran 1.97x the default build's
+  instructions, one calling `__add` 1.20x and `bench/callbacks.lua` 1.19x; all are now within
+  1.02x. `tables` runs 20% and `bench/jit/for_next.lua` 16% fewer instructions. The hot-loop tier
+  no longer sums its kernels' size on every backedge.
+- Lua metamethods of arithmetic (`__add`, `__sub`, ... with a table as first operand) and `__eq`,
+  `__lt` and `__le` of two tables run as frames of the threaded interpreter instead of through a
+  fresh Rust-to-Lua call (#150): `bench/methods.lua` runs at 0.92x of Lua 5.5.1 (was 1.15x) with
+  17% fewer instructions; `acc + v` with `__add` costs 2,247 instructions (was 2,875, Lua 5.5.1
+  2,439) and `a == b` with `__eq` 955 (was 1,272, Lua 5.5.1 727). Unbounded metamethod recursion
+  still ends in `C stack overflow` at the same depth, also across yields, and a tail call of a
+  built-in that runs in place (`return setmetatable(o, mt)`) returns without leaving the
+  interpreter.
+- `cargo xtask bench` (every mode) and `cargo xtask bench-jit` build rust-lua with every function
+  aligned to 64 bytes (`-C llvm-args=-align-all-functions=6`, in `target/align-64/`), so a change
+  that moves the hot code by a few bytes no longer shifts timings by up to 14%; the residual is
+  about 3.5%. `--align <bytes>` and `--no-align` choose otherwise, the reports record the
+  alignment, and `cargo xtask bench-chart` refuses to combine different ones
+  (`--previous-alignment` for a report of an older xtask) (#146).
+- A collector step empties only the populated slots of the prototype and closure caches and
+  reuses its root lists instead of allocating them: a short-lived `coroutine.wrap(f)(i)` takes
+  3,619 instead of 3,913 instructions (Lua 5.5.1: 2,692), and `gc`, `coroutines` and `methods`
+  execute about 1% fewer instructions. The resume/yield round trip is unchanged; what keeps it
+  above Lua 5.5.1 is in `docs/performance.md` (#151).
+- Calls, tail calls and returns between different Lua closures in the threaded interpreter
+  (`vm/threaded.rs`) now use a 128-entry direct-mapped `State::closure_cache` (cleared on GC and
+  `debug.upvaluejoin`) and keep `(cl, proto, uv0, uv1)` directly on `FastState`. Cross-closure
+  calls drop from 369 to 296 instructions per call (−20%), composed call/tail-call chains from
+  32,339 to 26,015 (−20%), and `bench/closures.lua` and `bench/spectralnorm.lua` take about 8%
+  fewer cycles in both builds; `fib` and `sort` take about 3% more (#148).
+- GitLab CI no longer runs merge-request pipelines next to branch pipelines. A branch push runs
+  `fmt`, `clippy` and `test:stable` without coverage. The full set, with coverage, MSRV, `no_std`,
+  QEMU, `semver`, the official test suite with and without `jit`, and the release build of the CLI,
+  runs on `master`, `dev`, tags and pipelines started through the API (`gw pipeline-run`), the web
+  UI or a schedule. The heavy jobs then run once per merge request and once after the merge, instead
+  of on every push as well (#153).
+- Table array slots use one tag byte and an eight-byte payload, reducing array storage by
+  43.75%. The collector scans tags to find collectable values. `rust-lua` now depends on
+  `zerocopy` 0.8 (no default features, `derive`; also in `no_std` builds), whose checked
+  conversions rebuild a `Value` from its tag and payload, so the crate keeps
+  `unsafe_code = "forbid"` (#136).
+- With `jit`, the array loop kernels check element types over an array part's tag bytes in
+  16-byte blocks and then sum, fill or rewrite the eight-byte cells in bulk. With `jit`,
+  `bench/jit/array_read`, `array_rmw`, `array_write` and `for_ipairs` execute 0.554×, 0.557×,
+  0.595× and 0.100× of the previous instructions, and `bench/tables` 0.955×. The default build is
+  unchanged. The measurements are in `docs/hot-loops.md` (#137).
+- The CLI needs Rust 1.88 (ratatui 0.30.1 and later do); the library still needs Rust 1.85. The
+  `test:msrv` CI job runs `cargo xtask ci test --package rust-lua` on 1.85, and the new
+  `test:msrv-cli` job runs `--package rust-lua-cli` on 1.88. The REPL's logic moved from
+  `crates/rust-lua-cli/src/repl.rs` to `session.rs`, where the plain REPL and the full-screen
+  interface share it. That covers compiling a line (`return <line>` first, then continuation
+  lines), the `local` warning, the `_PROMPT`/`_PROMPT2` lookup, printing results, and the history
+  file. The plain REPL behaves as before (#65).
+- Table array parts of 64 or more slots grow in place with `realloc` instead of being copied into
+  a new allocation, so building a 100,000-element table takes about 1 ms less and 684 instead of
+  1,168 page faults; smaller arrays are still copied. Together with #139's nested-loop folding, the
+  `jit` build runs `bench/jit/array_read`, `array_write` and `array_rmw` in 16.9%, 30.5% and 31.7%
+  of LuaJIT's time (from 71.1%, 116.2% and 103.0%), while every `bench/*.lua` workload stays within
+  1.009× of the default build's executed instructions and the default build within 1.004× of its
+  own before the change. The measurements are in `docs/hot-loops.md` (#130).
+- Code outside the table module reaches a table's array part only through layout-neutral
+  accessors (`table/array.rs`: `ArrayView`, `ArrayViewMut` and the `Table::array_*` methods),
+  which copy values in and out instead of handing out `&Value`s, so the array part can move to
+  Lua 5.5.1's tag byte plus 8-byte cell (#136). The threaded `GETI`/`GETTABLE` handlers compile
+  to the same instructions as before. Every `bench/*.lua` workload executes within 1.0008× of
+  the previous build's instructions with and without `jit`. With `jit`, `bench/jit/array_write`,
+  `array_read`, `array_rmw` and `for_ipairs` execute 0.923×, 0.971×, 0.976× and 0.756× of them
+  (#135).
+- Catching an ordinary error with `pcall` or `xpcall`, immediately or after a yield, keeps the
+  threaded interpreter's 264-slot register window, as the collector already did. Previously the
+  next call grew the stack again. A memory error or an emergency collection may still release it.
+  `bench/closures.lua`, which catches 100,000 errors, runs 1.6% fewer instructions in both builds
+  (#144).
+- The threaded interpreter prepares numeric `for` loops with integer bounds itself instead of
+  leaving and re-entering for every loop entry. `bench/nbody.lua`, which enters 3,000,014 loops,
+  executes 4.4% fewer instructions in both builds (#145).
+- The intern table for short strings fills to 3/4 before it grows fourfold, instead of
+  quadrupling at 1/2, so 20,000 strings take 512 KiB instead of 2 MiB. `bench/jit/for_pairs`
+  takes 1,238 page faults instead of 1,752 and runs in 13.5 ms instead of 14.5 ms, 80% of
+  LuaJIT's time. Its 50%-of-LuaJIT gate stays out of reach: the table construction alone takes
+  longer, and `docs/hot-loops.md` gives the measurements (#131).
+- Appends to a table's array part stay on the threaded interpreter's fast path: `OP_SETTABLE` and
+  `OP_SETI` also write a nil array slot of a table without a metatable, and integer `OP_MOD` and
+  `OP_MODK` no longer save registers for their float cases. Filling a 300,000-element table takes
+  215 instead of 324 instructions per element in the default build (Lua 5.5.1: 179); `tables`
+  runs 5% fewer instructions (#152).
+- Simple coroutine resumes, `coroutine.wrap` calls (including generic `for` `OP_TFORCALL`), yields,
+  and returns now switch threads inside one run of `State::execute_from` in release builds without
+  adding fields to `FastCtx` or `FastState`, using 16-byte `FlatResume` boundary records for errors,
+  general yields, and lazy `CallInfo` materialization for `debug` inspection. `bench/coroutines.lua`
+  executes 17.8% fewer instructions in the default build (15.3% with `jit`), with no regression on
+  `sort`, `callbacks`, or `fib` (#162).
+
+### Fixed
+
+- Lua functions called from Rust (a `table.sort` comparator, a `gsub` replacement function, a
+  metamethod, a `pcall` body) enter the threaded interpreter directly instead of through
+  `execute`: a comparator call takes 491 instead of 672 instructions (Lua 5.5.1: 382), and
+  `table.sort` with a Lua comparator is faster than in 2.0.0 again (0.293 s against 0.324 s for
+  300,000 integers; Lua 5.5.1: 0.220 s). New workload `bench/callbacks.lua`. `cargo xtask ci test`
+  runs the new Rust-to-Lua call tests and the performance regression tests in release, where the
+  threaded interpreter exists (#116).
+- `State::hook_trap` gets its `inline(always)` in release builds again; a doc comment slipped
+  between the attribute and the function in #132 (#116).
+- Count hooks fire as often as in `lua5.5` in generic `for` loops. `OP_TFORPREP` runs the
+  following `OP_TFORCALL`, and `OP_TFORCALL` the following `OP_TFORLOOP`, without a hook check,
+  as `lvm.c`'s `goto l_tforcall` and `goto l_tforloop` do. A count hook used to fire once more
+  per iteration and once more per loop (a 20-element `ipairs` loop with
+  `debug.sethook(f, "", 1)` gave 74 events against 52). The random hot-loop programs compared
+  with `lua5.5` draw count hooks again (#132).
+- Loops inside coroutines run in the threaded interpreter, and with `jit` in the hot-loop tier,
+  like loops on the main thread. A fresh coroutine's stack is smaller than the threaded
+  interpreter's register window, which only the main thread or a stack of 64 slots grew, so their
+  loops stayed in the switch interpreter: a 30M-iteration numeric loop took 0.78 s inside
+  `coroutine.wrap` against 0.32 s outside, with `jit` too. A coroutine now grows the window after
+  64 backward jumps in the switch interpreter, so coroutines that run no loop or only short ones
+  keep their small stacks. New workloads `bench/coroutine_loops.lua` (a script run inside
+  `coroutine.wrap`) and `bench/jit/co_for_loop.lua` (#118).
+- A workspace version bump no longer breaks `cargo xtask ci qemu` (the required `test:qemu` job):
+  when `examples/qemu-riscv32/Cargo.lock` records an older `rust-lua` than the workspace version,
+  `ci qemu` updates that entry with `cargo update -p rust-lua` before its `--locked` firmware build,
+  and a firmware lock that is still out of date fails with the command that fixes it. The release
+  steps in `README.md` now include updating the firmware's lock file (#143).
+- With `jit`, a numeric `for` loop that the tier does not accelerate no longer pays the backedge
+  trap on every iteration when its body only jumps forward (`if`, `goto continue`) and the
+  interpreter re-enters after a collector step: `bench/gc.lua` dropped from 1.022× to 1.012× of the
+  default build's executed instructions, so every `bench/*.lua` workload is within 2% (#129).
+- With `jit`, calls, tail calls and returns no longer re-arm the backedge trap for a function
+  without a numeric `for` or backward jump, and a function whose loops can none be accelerated
+  stops trapping as soon as its first loop is found so, instead of after each of its loops has
+  run 64 times. `bench/closures.lua` dropped from 1.022× to 1.010× of the default build's executed
+  instructions, `spectralnorm` from 1.017× to 1.007× and `coroutines` from 1.014× to 1.009×
+  (#142).
+
+## [2.0.3] - 2026-12-06
+
+A bug-fix release for the release-build interpreter. A hot loop that wrote an upvalue still open
+in its enclosing function (or a closed collectable upvalue), or that read a table with a
+non-integer key, used a little native stack on every iteration and overflowed it after about
+90,000 iterations. Behaviour and the public API are unchanged.
+
+### Fixed
+
+- Writing an open upvalue (or a closed collectable / uncached upvalue) or reading a non-integer
+  table key inside a hot loop no longer overflows the native stack in release builds: split the
+  bodies of `op_setupval_slow` and `op_gettable_slow` in `vm/threaded.rs` into `#[cold]` leaf
+  helpers so their tail-dispatching wrappers hold no stack allocas and LLVM lowers every threaded
+  slow-path `dispatch` to a sibling tail `jmp` (#128).
+
 ## [2.0.2] - 2026-12-05
 
 A bug-fix release for embedders that cap the heap. A state built with `LuaBuilder::memory_limit`
@@ -293,7 +692,9 @@ reference"); most notably, C modules cannot be loaded.
 - Recursive `__tostring` calls through `string.format` stay within the 2 MiB Rust stack on the Rust 1.85 MSRV as well as stable: the non-re-entrant `luaL_tolstring` fallback no longer keeps its formatting temporaries alive across metamethod calls. Regression coverage includes bare/modified `%s` and `%q` in all collector modes (#48)
 - The pinned Lua 5.5 test suite, `cargo-nextest` and `cargo-llvm-cov` archives are cached in `.cache/` (outside `target/`, which CI only keeps for successful jobs) and GitLab CI saves that directory with `when: always`, so `lua-tests` no longer downloads the suite from `www.lua.org` on every pipeline. Downloads use a short connect timeout and a cached archive with a matching SHA-256 is reused; `--cache-dir` and `XTASK_CACHE_DIR` change the location (#53)
 
-[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.2...master
+[Unreleased]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.1.0...master
+[2.1.0]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.3...v2.1.0
+[2.0.3]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.2...v2.0.3
 [2.0.2]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.1...v2.0.2
 [2.0.1]: https://git.javerik.dev/opensource/rust-lua/-/compare/v2.0.0...v2.0.1
 [2.0.0]: https://git.javerik.dev/opensource/rust-lua/-/compare/v1.0.1...v2.0.0

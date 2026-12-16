@@ -1,6 +1,6 @@
 //! Differential cases captured from `lua5.5` (5.5.1). See `tests/mod.rs`.
 
-use super::{check, check_err};
+use super::{check, check_err, check_libs};
 
 #[test]
 fn integer_and_float_edges() {
@@ -121,5 +121,90 @@ if n then print("no") else print("else") end
 local a, b = 1, nil
 print(a and b, a or b)"#,
         "true\tfalse\tfalse\nthen\nelse\nnil\t1\n",
+    );
+}
+
+#[test]
+fn integer_reduction_and_fallback() {
+    super::check_libs(
+        r#"local sum = 9223372036854775807
+for i = 19999, 1, -2 do sum = sum + i end
+print(sum)
+local n = 0
+for i = 1, 200 do n = n + i; if i == 150 then break end end
+print(n)
+local hooks = 0
+local function count() hooks = hooks + 1 end
+debug.sethook(count, "", 1)
+for i = 1, 100 do n = n + i end
+debug.sethook()
+print(n, hooks)"#,
+        "-9223372036754775809\n11325\n16375\t207\n",
+    );
+    check_err(
+        r#"local sum = setmetatable({}, {__add = function() return false end})
+for i = 1, 200 do
+  sum = sum + i
+end"#,
+        "",
+        "stdin:3: attempt to perform arithmetic on a boolean value (local 'sum')",
+    );
+}
+
+/// The inline common cases of `OP_EQK`, `OP_LEN` and `OP_SETI` in the
+/// threaded interpreter and their out-of-line rest (#156): every constant
+/// type against every operand type, long strings, `-0.0` and NaN; lengths of
+/// strings, empty, full, appended and holed arrays, tables with a hash part
+/// and `__len`; stores of collectables, appends, `__newindex` and errors.
+#[test]
+fn eqk_len_seti_fast_paths_and_their_rest() {
+    check_libs(
+        r#"local long = string.rep("x", 50)
+local long2 = string.rep("x", 49) .. "x"
+local vals = {1, 1.0, -0.0, 0, 2^53, "a", "ab", long2, true, false, nil, {}, print, 0/0}
+local out = {}
+for i = 1, 14 do
+  local x = vals[i]
+  out[#out + 1] = tostring(x == 1) .. tostring(x == 1.0) .. tostring(x == 0)
+    .. tostring(x == 0.0) .. tostring(x == "a") .. tostring(x == true)
+    .. tostring(x == nil) .. tostring(x == false) .. tostring(x == 9007199254740992)
+    .. tostring(x == long) .. tostring(x ~= "ab")
+end
+print(table.concat(out, " "))
+local s = 0
+for i = 1, 300 do if i == 7 or i == 7.0 then s = s + 1 end end
+print(s)
+local e = {}
+print(#e, #"", #"hello", #long)
+local t = {1, 2, 3}
+print(#t)
+t[4] = 4 print(#t)
+t[5] = 5 t[6] = 6 print(#t)
+t[6] = nil print(#t)
+t[3] = nil print(#t)
+local m = {1, 2, 3, x = 1}
+print(#m)
+m[4] = 4 print(#m)
+local h = setmetatable({1, 2}, {__len = function() return 42 end})
+print(#h)
+local full = {}
+for i = 1, 16 do full[i] = i end
+print(#full)
+full[17] = 17 print(#full)
+local holes = {}
+for i = 1, 20 do holes[#holes + 1] = i end
+print(#holes)
+local q = {0, 0, 0}
+for i = 1, 5 do q[1] = i q[2] = "s" .. i q[3] = {i} q[4] = i end
+print(q[1], q[2], q[3][1], q[4], #q)
+local seen = {}
+local p = setmetatable({}, {__newindex = function(_, k, v) seen[#seen + 1] = k .. "=" .. v end})
+p[1] = 10 p[2] = 20
+print(table.concat(seen, ","), rawlen(p))
+local ok, err = pcall(function() local n = nil; n[1] = 5 end)
+print(ok, err)
+ok, err = pcall(function() return #5 end)
+print(ok, err)"#,
+        "truetruefalsefalsefalsefalsefalsefalsefalsefalsetrue truetruefalsefalsefalsefalsefalsefalsefalsefalsetrue falsefalsetruetruefalsefalsefalsefalsefalsefalsetrue falsefalsetruetruefalsefalsefalsefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsefalsetruefalsetrue falsefalsefalsefalsetruefalsefalsefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsefalsefalsefalsefalse falsefalsefalsefalsefalsefalsefalsefalsefalsetruetrue falsefalsefalsefalsefalsetruefalsefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsetruefalsefalsetrue falsefalsefalsefalsefalsefalsetruefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsefalsefalsefalsetrue falsefalsefalsefalsefalsefalsefalsefalsefalsefalsetrue\n1\n0\t0\t5\t50\n3\n4\n6\n5\n5\n3\n4\n42\n16\n17\n20\n5\ts5\t5\t5\t4\n1=10,2=20\t0\nfalse\tstdin:43: attempt to index a nil value (local 'n')\nfalse\tstdin:45: attempt to get length of a number value\n",
     );
 }

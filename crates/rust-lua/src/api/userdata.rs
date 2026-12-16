@@ -1320,11 +1320,15 @@ mod tests {
         let err = lua.exec("fr:give()").unwrap_err();
         assert!(err.message().contains("different Lua state"), "{}", err);
 
-        // Passing an unconvertible value (thread) to a userdata method fails cleanly.
+        // Passing the wrong value type (a thread) to a userdata method fails cleanly.
         let err = lua
             .exec("bad:need_int(coroutine.create(function() end))")
             .unwrap_err();
-        assert!(err.message().contains("cannot be converted"), "{}", err);
+        assert!(
+            err.message().contains("expected an integer, got thread"),
+            "{}",
+            err
+        );
     }
 
     #[test]

@@ -1385,3 +1385,147 @@ print(pcall(f))"#,
         None,
     );
 }
+
+/// Ordinary errors caught by `pcall_raw` retain an existing 264-slot register
+/// window instead of shrinking it back to the basic stack size (#144).
+#[test]
+fn pcall_raw_retains_fast_window_on_ordinary_error() {
+    let mut state = new_state(false);
+    // Warm up the main thread so it allocates the 264-slot register window.
+    let warmup = load(&mut state, "local x = 1 + 2; return x");
+    let res = state.call_function(warmup, &[]).unwrap();
+    assert!(matches!(res.as_slice(), [Value::Integer(3)]));
+    assert_eq!(state.thread.stack.len(), 264);
+
+    // Raise an ordinary error caught by `pcall_raw` inside `call_function`.
+    let fail = load(&mut state, "error('boom')");
+    let err = state.call_function(fail, &[]).unwrap_err();
+    assert_eq!(err.status, crate::vm::Status::Runtime);
+    assert_eq!(
+        state.thread.stack.len(),
+        264,
+        "pcall_raw shrank the register window on an ordinary error"
+    );
+    assert_eq!(
+        state.heap.total_bytes(),
+        state.heap.recount_bytes() + crate::heap::HeapObject::extra_bytes(&state.thread),
+    );
+}
+
+/// Ordinary errors raised after a yield inside `pcall` inside a coroutine
+/// (`finish_pcall_k`) retain the coroutine's existing 264-slot register window
+/// (#144).
+#[test]
+fn finish_pcall_k_retains_fast_window_after_yield_and_error() {
+    let mut state = new_state(false);
+    let src = r#"
+co = coroutine.create(function()
+    -- Yield once from the top-level Lua frame so the fast resume path
+    -- allocates the 264-slot register window on this coroutine.
+    coroutine.yield("warm")
+    local ok, err = pcall(function()
+        coroutine.yield("in-pcall")
+        error("boom")
+    end)
+    -- Yield while still suspended so the test can inspect `co`'s stack
+    -- before coroutine teardown.
+    coroutine.yield("after-pcall", ok, err)
+end)
+local ok1, tag1 = coroutine.resume(co)
+assert(ok1 and tag1 == "warm")
+local ok2, tag2 = coroutine.resume(co)
+assert(ok2 and tag2 == "in-pcall")
+local ok3, tag3, pok, perr = coroutine.resume(co)
+assert(ok3 and tag3 == "after-pcall" and pok == false)
+assert(string.find(perr, "boom", 1, true))
+return co
+"#;
+    state.open_string();
+    let chunk = load(&mut state, src);
+    let res = state.call_function(chunk, &[]).unwrap();
+    let Value::Thread(co_ref) = res[0] else {
+        panic!("expected returned `co` to be a thread, got {:?}", res[0]);
+    };
+    let co_len = state.heap.get(co_ref).unwrap().stack.len();
+    assert_eq!(
+        co_len, 264,
+        "finish_pcall_k shrank the coroutine's register window on an ordinary error"
+    );
+}
+
+/// Deeply grown stacks still release excess capacity on error recovery,
+/// small `max_lua_stack` limits are respected (including after stack overflow
+/// and GC), and stacks smaller than the window are never enlarged (#144).
+#[test]
+fn pcall_shrinks_deep_stack_and_respects_max_lua_stack() {
+    // 1. Deep recursion caught by `pcall_raw` shrinks back to the slots in
+    //    use plus the next frame's 256-slot window (#159) and releases excess
+    //    Vec capacity.
+    let mut state = new_state(false);
+    let deep = load(
+        &mut state,
+        r#"
+local function rec(n)
+    local a, b, c, d = n, n + 1, n + 2, n + 3
+    if n == 0 then error("deep") end
+    return a + b + c + d + rec(n - 1)
+end
+rec(250)
+"#,
+    );
+    let err = state.call_function(deep, &[]).unwrap_err();
+    assert_eq!(err.status, crate::vm::Status::Runtime);
+    // The 21 slots in use (the base frame's `LUA_MINSTACK`) and a 256-slot
+    // window above them, plus `EXTRA_STACK`.
+    assert_eq!(state.thread.live_len(), 21);
+    assert_eq!(state.thread.stack.len(), 21 + 256 + 5);
+    assert!(
+        state.thread.stack.capacity() <= 2 * 264,
+        "excess stack capacity was not released: {}",
+        state.thread.stack.capacity()
+    );
+
+    // 2. Small `max_lua_stack` limits: stack overflow + recovery + GC must
+    //    always leave `stack_size() <= max_lua_stack` and allow another
+    //    clean `stack overflow` (never `error in error handling`).
+    for limit in [40usize, 100, 258, 259, 260] {
+        let mut s = new_state(false);
+        s.max_lua_stack = limit;
+        let overflow = load(&mut s, "local function f() return 1 + f() end; return f()");
+        let err1 = s.call_function(overflow, &[]).unwrap_err();
+        let msg1 = String::from_utf8_lossy(&s.error_message(&err1)).into_owned();
+        assert!(msg1.ends_with("stack overflow"), "limit={limit}: {msg1}");
+        assert!(
+            s.thread.stack_size() <= limit,
+            "limit={limit}: stack_size {} exceeded max_lua_stack",
+            s.thread.stack_size()
+        );
+        if limit >= 259 {
+            assert!(
+                s.thread.stack.len() >= 264,
+                "limit={limit}: expected the 264-slot window to be retained, got {}",
+                s.thread.stack.len()
+            );
+        }
+        // GC must also respect `max_lua_stack`.
+        s.collect_garbage();
+        assert!(
+            s.thread.stack_size() <= limit,
+            "limit={limit}: stack_size {} exceeded max_lua_stack after GC",
+            s.thread.stack_size()
+        );
+        // Second overflow must still be `stack overflow`, not `error in error handling`.
+        let overflow2 = load(&mut s, "local function f() return 1 + f() end; return f()");
+        let err2 = s.call_function(overflow2, &[]).unwrap_err();
+        let msg2 = String::from_utf8_lossy(&s.error_message(&err2)).into_owned();
+        assert!(msg2.ends_with("stack overflow"), "limit={limit}: {msg2}");
+    }
+
+    // 3. A stack smaller than the window is never enlarged by shrinking.
+    let mut small = new_state(false);
+    let initial_len = small.thread.stack.len();
+    assert!(initial_len < 264);
+    let fail_res: Result<(), _> = small.pcall_raw(1, 0, |s| Err(s.runerror("small")));
+    assert!(fail_res.is_err());
+    assert_eq!(small.thread.stack.len(), initial_len);
+}

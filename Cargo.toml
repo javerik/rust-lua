@@ -2,9 +2,10 @@
 resolver = "3"
 members = ["crates/rust-lua", "crates/rust-lua-cli", "xtask"]
 default-members = ["crates/rust-lua", "crates/rust-lua-cli"]
+exclude = ["examples/qemu-riscv32"]
 
 [workspace.package]
-version = "2.0.2"
+version = "2.1.0"
 edition = "2024"
 rust-version = "1.85"
 license = "MIT OR Apache-2.0"

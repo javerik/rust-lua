@@ -2,8 +2,10 @@
 //!
 //! A port of the reference design (`ltable.c`):
 //!
-//! - The **array part** holds the values of the keys `1..=n` in a
-//!   `Vec<Value>`, where `n` is the array size (some entries may be `nil`).
+//! - The **array part** holds the values of the keys `1..=n` in parallel
+//!   tag and payload slices, where `n` is the array size (some entries may be
+//!   `nil`). Code outside this module reaches it only through the views and
+//!   `Table::array_*` methods of `array.rs`.
 //! - The **hash part** is a power-of-two array of nodes with chained scatter
 //!   and Brent's variation: every key has a *main position* computed from
 //!   its hash. Colliding keys are chained through the `next` offsets of the
@@ -31,8 +33,13 @@
 //! strings, for comparing contents. The methods therefore take it as a
 //! parameter; the `Heap::table_*` methods pass it in.
 
+mod array;
+use array::{Array, SLOT_BYTES};
 #[cfg(test)]
 mod tests;
+
+#[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+pub(crate) use array::{ArrayView, ArrayViewMut, SlotMut};
 
 use alloc::boxed::Box;
 use alloc::vec;
@@ -49,6 +56,14 @@ const MAX_ABITS: usize = 31;
 
 /// The largest array part (`MAXASIZE`).
 const MAX_ASIZE: usize = 1 << MAX_ABITS;
+
+/// Array parts with at least this many slots grow with `realloc` (#140);
+/// smaller ones are copied into a fresh block. Allocators serve small blocks
+/// from per-thread caches that `realloc` bypasses (glibc's tcache holds blocks
+/// up to 1,032 bytes): growing every interior table of
+/// `bench/binarytrees.lua` from one slot to two with `realloc` executed 4.4%
+/// more instructions. A copy of under 1 KiB costs less than that detour.
+const REALLOC_MIN_SLOTS: usize = 64;
 
 /// The largest hash part (`MAXHSIZE`, `2^MAXHBITS` nodes with `MAXHBITS =
 /// MAXABITS - 1`).
@@ -114,22 +129,37 @@ const KEY_RUST_FN: u8 = 8;
 const KEY_UD: u8 = 9;
 const KEY_THREAD: u8 = 10;
 
-/// Packs a [`Value`] into a compact `(tag, payload)` key pair for [`Node`].
+/// Pack an array value or hash key. Extract the tag separately so the
+/// full-width payloads can share one load.
 #[inline(always)]
-fn pack_key(key: Value) -> (u8, u64) {
-    match key {
-        Value::Nil => (KEY_NIL, 0),
-        Value::Boolean(b) => (KEY_BOOL, u64::from(b)),
-        Value::Integer(i) => (KEY_INT, i as u64),
-        Value::Float(f) => (KEY_FLOAT, f.to_bits()),
-        Value::LightUserdata(p) => (KEY_LIGHT_UD, p),
-        Value::String(h) => (KEY_STR, h.raw_bits()),
-        Value::Table(h) => (KEY_TABLE, h.raw_bits()),
-        Value::LuaFunction(h) => (KEY_LUA_FN, h.raw_bits()),
-        Value::RustFunction(h) => (KEY_RUST_FN, h.raw_bits()),
-        Value::Userdata(h) => (KEY_UD, h.raw_bits()),
-        Value::Thread(h) => (KEY_THREAD, h.raw_bits()),
-    }
+fn pack_key(value: Value) -> (u8, u64) {
+    let tag = match value {
+        Value::Nil => KEY_NIL,
+        Value::Boolean(_) => KEY_BOOL,
+        Value::Integer(_) => KEY_INT,
+        Value::Float(_) => KEY_FLOAT,
+        Value::LightUserdata(_) => KEY_LIGHT_UD,
+        Value::String(_) => KEY_STR,
+        Value::Table(_) => KEY_TABLE,
+        Value::LuaFunction(_) => KEY_LUA_FN,
+        Value::RustFunction(_) => KEY_RUST_FN,
+        Value::Userdata(_) => KEY_UD,
+        Value::Thread(_) => KEY_THREAD,
+    };
+    let bits = match value {
+        Value::Nil => 0,
+        Value::Boolean(b) => u64::from(b),
+        Value::Integer(i) => i as u64,
+        Value::Float(f) => f.to_bits(),
+        Value::LightUserdata(p) => p,
+        Value::String(h) => h.raw_bits(),
+        Value::Table(h) => h.raw_bits(),
+        Value::LuaFunction(h) => h.raw_bits(),
+        Value::RustFunction(h) => h.raw_bits(),
+        Value::Userdata(h) => h.raw_bits(),
+        Value::Thread(h) => h.raw_bits(),
+    };
+    (tag, bits)
 }
 
 /// Unpacks a `(tag, payload)` pair back into a [`Value`].
@@ -153,7 +183,7 @@ fn unpack_key(tag: u8, val: u64) -> Value {
 
 /// A node of the hash part (32 bytes, power-of-two stride, 2 per cache line).
 #[derive(Debug, Clone, Copy)]
-struct Node {
+pub(crate) struct Node {
     /// `Nil` for a free node or a dead key.
     value: Value,
     /// Packed key payload (handle bits, integer, float bits, boolean).
@@ -166,8 +196,22 @@ struct Node {
 
 impl Node {
     #[inline(always)]
-    fn key(self) -> Value {
+    pub(crate) fn key(self) -> Value {
         unpack_key(self.key_tag, self.key_val)
+    }
+
+    /// The stored value (`Value::Nil` for a free node or dead key).
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn value(self) -> Value {
+        self.value
+    }
+
+    /// Returns the integer key payload if this node's key is an integer.
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn int_key(self) -> Option<i64> {
+        (self.key_tag == KEY_INT).then_some(self.key_val as i64)
     }
 
     #[inline(always)]
@@ -195,7 +239,7 @@ const FREE_NODE: Node = Node {
 #[derive(Debug, Default)]
 pub(crate) struct TablePool {
     /// Pooled array parts for lengths `1..=8` (`arrays[len - 1]`).
-    arrays: [Vec<Box<[Value]>>; 8],
+    arrays: [Vec<Array>; 8],
     /// Pooled hash parts for power-of-two lengths `1, 2, 4, 8`.
     nodes: [Vec<Box<[Node]>>; 4],
 }
@@ -211,7 +255,7 @@ impl TablePool {
             let bucket = &mut self.arrays[alen - 1];
             if bucket.len() < Self::MAX_PER_BUCKET {
                 let mut buf = core::mem::take(&mut table.array);
-                buf.fill(Value::Nil);
+                buf.clear_for_pool();
                 bucket.push(buf);
             }
         }
@@ -226,6 +270,35 @@ impl TablePool {
         }
     }
 
+    /// Reuse small buffers when the last SETLIST in a constructor expands
+    /// its array. Hash entries, when present, require the normal resize path.
+    pub(crate) fn grow_list_array(
+        &mut self,
+        table: &mut Table,
+        n: usize,
+        budget: Option<usize>,
+    ) -> Result<bool, TableError> {
+        let old = table.array.len();
+        if n > 8 || !table.nodes.is_empty() {
+            return Ok(false);
+        }
+        if budget.is_some_and(|b| (n - old) * SLOT_BYTES > b) {
+            return Err(TableError::NoMemory);
+        }
+        let mut array = match self.arrays[n - 1].pop() {
+            Some(array) => array,
+            None => Array::try_new(n)?,
+        };
+        array.copy_prefix(&table.array);
+        let mut previous = core::mem::replace(&mut table.array, array);
+        if old > 0 && self.arrays[old - 1].len() < Self::MAX_PER_BUCKET {
+            previous.clear_for_pool();
+            self.arrays[old - 1].push(previous);
+        }
+        table.len_hint.set((n / 2) as u32);
+        Ok(true)
+    }
+
     /// Allocates a table using pooled buffers when available.
     #[inline]
     pub(crate) fn alloc_table(&mut self, narray: usize, nhash: usize) -> Table {
@@ -233,11 +306,9 @@ impl TablePool {
         let array = if (1..=8).contains(&narray) {
             self.arrays[narray - 1]
                 .pop()
-                .unwrap_or_else(|| vec![Value::Nil; narray].into_boxed_slice())
-        } else if narray == 0 {
-            Box::new([])
+                .unwrap_or_else(|| Array::new(narray))
         } else {
-            vec![Value::Nil; narray].into_boxed_slice()
+            Array::new(narray)
         };
         let nnodes = node_count(nhash);
         let nodes = if matches!(nnodes, 1 | 2 | 4 | 8) {
@@ -273,7 +344,7 @@ impl TablePool {
 /// A Lua table (56 bytes, so `Slot<Table>` is exactly 64 bytes = 1 cache line).
 #[derive(Debug, Default)]
 pub(crate) struct Table {
-    array: Box<[Value]>,
+    array: Array,
     /// Empty (no hash part) or a power-of-two number of nodes.
     nodes: Box<[Node]>,
     metatable: Option<Gc<Table>>,
@@ -461,7 +532,7 @@ impl Table {
         let narray = narray.min(MAX_ASIZE);
         Table {
             last_free: nodes.len() as u32,
-            array: vec![Value::Nil; narray].into_boxed_slice(),
+            array: Array::new(narray),
             nodes,
             metatable: None,
             // `luaH_resize` sets the initial hint.
@@ -482,17 +553,16 @@ impl Table {
         }
         let narray = narray.min(MAX_ASIZE);
         let nnodes = node_count(nhash);
-        let mut array = Vec::new();
+        let array = Array::try_new(narray)?;
         let mut nodes = Vec::new();
-        if array.try_reserve_exact(narray).is_err() || nodes.try_reserve_exact(nnodes).is_err() {
+        if nodes.try_reserve_exact(nnodes).is_err() {
             return Err(TableError::NoMemory);
         }
-        array.resize(narray, Value::Nil);
         nodes.resize(nnodes, FREE_NODE);
         let nodes = nodes.into_boxed_slice();
         Ok(Table {
             last_free: nodes.len() as u32,
-            array: array.into_boxed_slice(),
+            array,
             nodes,
             metatable: None,
             len_hint: Cell::new((narray / 2) as u32),
@@ -517,7 +587,14 @@ impl Table {
     /// Bytes owned outside the table struct (for heap accounting).
     #[inline]
     pub(crate) fn heap_bytes(&self) -> usize {
-        self.array.len() * size_of::<Value>() + self.nodes.len() * size_of::<Node>()
+        self.array.len() * SLOT_BYTES + self.nodes.len() * size_of::<Node>()
+    }
+
+    /// Allocation estimate for a short `OP_NEWTABLE` with decoded part sizes.
+    #[cfg(not(feature = "opcode-stats"))]
+    #[inline(always)]
+    pub(crate) fn newtable_bytes(narray: usize, nnodes: usize) -> usize {
+        size_of::<Table>() + narray * SLOT_BYTES + nnodes * size_of::<Node>()
     }
 
     /// Estimated heap bytes for an array of `narray` values and a hash part
@@ -525,7 +602,7 @@ impl Table {
     pub(crate) fn layout_bytes(narray: usize, nhash: usize) -> Option<usize> {
         let narray = narray.min(MAX_ASIZE);
         let nnodes = try_node_count(nhash)?;
-        let array_bytes = narray.checked_mul(size_of::<Value>())?;
+        let array_bytes = narray.checked_mul(SLOT_BYTES)?;
         let node_bytes = nnodes.checked_mul(size_of::<Node>())?;
         array_bytes.checked_add(node_bytes)
     }
@@ -544,17 +621,12 @@ impl Table {
         self.metatable = metatable;
     }
 
-    /// The array part, for the collector (`traverseephemeron`).
-    pub(crate) fn array_part(&self) -> &[Value] {
-        &self.array
-    }
-
-    /// Mutable view of the array part, for fast-path in-place operations
-    /// (`table.sort`, `table.insert`, `table.remove`).
-    #[cfg(feature = "lib-table")]
-    #[inline]
-    pub(crate) fn array_part_mut(&mut self) -> &mut [Value] {
-        &mut self.array
+    /// The hash nodes slice in `luaH_next` traversal order, for hot-loop
+    /// generic `for` kernels (`pairs`/`next`).
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    #[inline(always)]
+    pub(crate) fn hash_nodes(&self) -> &[Node] {
+        &self.nodes
     }
 
     /// Updates the cached border hint.
@@ -562,12 +634,6 @@ impl Table {
     #[inline]
     pub(crate) fn set_len_hint(&self, hint: u32) {
         self.len_hint.set(hint);
-    }
-
-    /// Mutable access to the array part.
-    #[inline]
-    pub(crate) fn array_mut(&mut self) -> &mut [Value] {
-        &mut self.array
     }
 
     /// The live entries of the hash part as `(key, value)`, in node order
@@ -583,9 +649,9 @@ impl Table {
     /// Removes every value of the array part for which `keep` is false
     /// (`clearbyvalues`, array part).
     pub(crate) fn retain_array(&mut self, mut keep: impl FnMut(Value) -> bool) {
-        for value in &mut self.array {
-            if !value.is_nil() && !keep(*value) {
-                *value = Value::Nil;
+        for mut slot in self.array_view_mut().iter_mut() {
+            if !slot.is_nil() && !keep(slot.get()) {
+                slot.set(Value::Nil);
             }
         }
     }
@@ -671,8 +737,8 @@ impl Table {
     /// `t[k]` for an integer key (`luaH_getint`).
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn get_int(&self, k: i64) -> Value {
-        if let Some(v) = self.array.get(int_key_index(k)) {
-            return *v;
+        if let Some(v) = self.array_view().get(int_key_index(k)) {
+            return v;
         }
         if self.nodes.is_empty() {
             return Value::Nil;
@@ -686,23 +752,48 @@ impl Table {
             .map_or(Value::Nil, |n| self.nodes[n].value)
     }
 
-    /// Fast array-only reference lookup for integer key `k` (zero cold calls).
+    /// Calls `store` with `t[k]` if it is not `nil` (`luaH_getint`), and
+    /// returns whether it did. Like [`Table::array_get_int_with`], but it
+    /// also searches the hash part, for the slow paths of the threaded
+    /// handlers.
     #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
     #[inline(always)]
-    pub(crate) fn array_get_int_ref(&self, k: i64) -> Option<&Value> {
-        let v = self.array.get(int_key_index(k))?;
+    pub(crate) fn get_int_with(&self, k: i64, store: impl FnOnce(Value)) -> bool {
+        let found = match self.array_view().get(int_key_index(k)) {
+            Some(v) => (!v.is_nil()).then_some(v),
+            None if self.nodes.is_empty() => None,
+            None => self.get_int_hash_ref(k).copied(),
+        };
+        match found {
+            Some(v) => {
+                store(v);
+                true
+            }
+            None => false,
+        }
+    }
+
+    /// The non-nil value of `k` in the hash part.
+    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+    #[cold]
+    fn get_int_hash_ref(&self, k: i64) -> Option<&Value> {
+        let n = self.find_int_node(k, int_hash(k))?;
+        let v = &self.nodes[n].value;
         (!v.is_nil()).then_some(v)
     }
 
-    /// Overwrites an existing non-nil array entry for `k` with `value`
-    /// without resizing or clearing `flags`. Callers must only pass
+    /// Stores `value` into the array slot of `k` without resizing or
+    /// clearing `flags`: over a non-nil entry, or into a nil slot of a table
+    /// without a metatable (no `__newindex` to consult), as
+    /// [`array_set_int`](Self::array_set_int) does, so appends inside the
+    /// array part stay on the fast path (#152). Callers must only pass
     /// non-collectable `value` (no GC barrier needed).
     #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
     #[inline(always)]
     pub(crate) fn set_existing_array_nocoll(&mut self, k: i64, value: Value) -> bool {
-        if let Some(slot) = self.array.get_mut(int_key_index(k)) {
-            if !slot.is_nil() {
-                *slot = value;
+        if let Some(mut slot) = self.array.slot_mut(int_key_index(k)) {
+            if self.metatable.is_none() || !slot.is_nil() {
+                slot.set(value);
                 return true;
             }
         }
@@ -766,28 +857,6 @@ impl Table {
             next = node.next;
         }
         false
-    }
-
-    /// Reference to the non-nil value at integer key `k`, avoiding copying a
-    /// 16-byte `Value` through the stack just to check `is_nil()`.
-    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
-    #[inline(always)]
-    pub(crate) fn get_int_ref(&self, k: i64) -> Option<&Value> {
-        if let Some(v) = self.array.get(int_key_index(k)) {
-            return (!v.is_nil()).then_some(v);
-        }
-        if self.nodes.is_empty() {
-            return None;
-        }
-        self.get_int_hash_ref(k)
-    }
-
-    #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
-    #[cold]
-    fn get_int_hash_ref(&self, k: i64) -> Option<&Value> {
-        let n = self.find_int_node(k, int_hash(k))?;
-        let v = &self.nodes[n].value;
-        (!v.is_nil()).then_some(v)
     }
 
     /// Reference to the non-nil value at short-string key `key` with
@@ -879,11 +948,11 @@ impl Table {
     /// a non-nil value (`luaV_fastseti`); returns whether it did.
     #[cfg_attr(not(debug_assertions), inline(always))]
     pub(crate) fn set_int_existing(&mut self, k: i64, value: Value) -> bool {
-        if let Some(slot) = self.array.get_mut(int_key_index(k)) {
+        if let Some(mut slot) = self.array.slot_mut(int_key_index(k)) {
             if slot.is_nil() {
                 return false;
             }
-            *slot = value;
+            slot.set(value);
             return true;
         }
         match self.find_int_node(k, int_hash(k)) {
@@ -1062,13 +1131,8 @@ impl Table {
         let key = normalize(key);
         let (hash, slot, is_str) = match key {
             Value::Integer(k) => {
-                if let Some(i) = self.array_index(k) {
-                    let slot = &mut self.array[i];
-                    if !slot.is_nil() || self.metatable.is_none() {
-                        *slot = value;
-                        return Ok(true);
-                    }
-                    return Ok(false);
+                if let Some(written) = self.array_set_int(k, value) {
+                    return Ok(written);
                 }
                 return self.fast_set_int_fallback(strings, k, value, max_growth);
             }
@@ -1267,8 +1331,8 @@ impl Table {
         value: Value,
         max_growth: Option<usize>,
     ) -> Result<(), TableError> {
-        if let Some(slot) = self.array.get_mut(int_key_index(k)) {
-            *slot = value;
+        if let Some(mut slot) = self.array.slot_mut(int_key_index(k)) {
+            slot.set(value);
             return Ok(());
         }
         let key = Value::Integer(k);
@@ -1296,7 +1360,14 @@ impl Table {
         }
         let start = last - n;
         if last <= self.array.len() {
-            self.array[start..last].copy_from_slice(values);
+            for (mut slot, &value) in self
+                .array_view_mut()
+                .range_mut(start..last)
+                .iter_mut()
+                .zip(values)
+            {
+                slot.set(value);
+            }
         } else {
             for (idx, &v) in values.iter().enumerate() {
                 self.set_int(strings, (start + idx + 1) as i64, v, max_growth)?;
@@ -1316,8 +1387,8 @@ impl Table {
         max_growth: Option<usize>,
     ) -> Result<(), TableError> {
         if let Value::Integer(k) = key {
-            if let Some(i) = self.array_index(k) {
-                self.array[i] = value;
+            if let Some(mut slot) = self.array.slot_mut(int_key_index(k)) {
+                slot.set(value);
                 return Ok(());
             }
         }
@@ -1440,9 +1511,9 @@ impl Table {
             if start >= end {
                 break;
             }
-            let count = self.array[start..end]
+            let count = self.array_view().tags()[start..end]
                 .iter()
-                .filter(|v| !v.is_nil())
+                .filter(|&&tag| tag != KEY_NIL)
                 .count();
             *num += count;
             used += count;
@@ -1502,7 +1573,7 @@ impl Table {
         let nnodes = try_node_count(nhash).ok_or(TableError::NoMemory)?;
         if let Some(budget) = max_growth {
             let new_bytes = array_size
-                .checked_mul(size_of::<Value>())
+                .checked_mul(SLOT_BYTES)
                 .and_then(|a| nnodes.checked_mul(size_of::<Node>())?.checked_add(a))
                 .ok_or(TableError::NoMemory)?;
             let old_bytes = self.heap_bytes();
@@ -1514,15 +1585,14 @@ impl Table {
         if new_nodes.try_reserve_exact(nnodes).is_err() {
             return Err(TableError::NoMemory);
         }
-        let new_array = if array_size != self.array.len() {
-            let mut v = Vec::new();
-            if v.try_reserve_exact(array_size).is_err() {
-                return Err(TableError::NoMemory);
-            }
-            let keep = self.array.len().min(array_size);
-            v.extend_from_slice(&self.array[..keep]);
-            v.resize(array_size, Value::Nil);
-            Some(v.into_boxed_slice())
+        let old_size = self.array.len();
+        let new_array = if array_size > old_size && old_size >= REALLOC_MIN_SLOTS {
+            self.array.grow(array_size)?;
+            None
+        } else if array_size != old_size {
+            let mut array = Array::try_new(array_size)?;
+            array.copy_prefix(&self.array);
+            Some(array)
         } else {
             None
         };
@@ -1532,7 +1602,12 @@ impl Table {
         if let Some(new_array) = new_array {
             let old_array = core::mem::replace(&mut self.array, new_array);
             if array_size < old_array.len() {
-                for (i, &value) in old_array[array_size..].iter().enumerate() {
+                for (i, value) in old_array
+                    .view()
+                    .range(array_size..old_array.len())
+                    .iter()
+                    .enumerate()
+                {
                     if !value.is_nil() {
                         // `array_size + i + 1 <= MAX_ASIZE` fits in an `i64`.
                         let k = (array_size + i + 1) as i64;
@@ -1573,7 +1648,7 @@ impl Table {
         let asize = self.array.len();
         let start = self.next_index(strings, key)?;
         if start < asize {
-            for (i, &value) in self.array.iter().enumerate().skip(start) {
+            for (i, value) in self.array_view().iter().enumerate().skip(start) {
                 if !value.is_nil() {
                     // `i + 1 <= MAX_ASIZE` fits in an `i64`.
                     return Ok(Some((Value::Integer(i as i64 + 1), value)));
@@ -1587,6 +1662,21 @@ impl Table {
             .skip(node_start)
             .find(|n| !n.value.is_nil())
             .map(|n| (n.key(), n.value)))
+    }
+
+    /// The traversal position after `key` (`findindex` of `luaH_next`): array
+    /// slots `0..array_size()` come first, then hash nodes
+    /// `array_size()..array_size() + hash_size()`. Returns
+    /// [`TableError::InvalidNextKey`] if `key` is neither `nil` nor present
+    /// (live or dead) in the table.
+    #[cfg(all(feature = "jit", not(feature = "opcode-stats")))]
+    #[inline]
+    pub(crate) fn next_position(
+        &self,
+        strings: &Arena<LuaString>,
+        key: Value,
+    ) -> Result<usize, TableError> {
+        self.next_index(strings, key)
     }
 
     /// The traversal index after `key`: array slots are numbered first, then
@@ -1610,7 +1700,7 @@ impl Table {
 
     /// Whether array slot `k` (1-based) is empty (`arraykeyisempty`).
     fn array_key_is_empty(&self, k: usize) -> bool {
-        self.array[k - 1].is_nil()
+        self.array_view().tags()[k - 1] == KEY_NIL
     }
 
     /// A border in the array part between `i` and `j`, with `t[i]` present
@@ -1645,6 +1735,44 @@ impl Table {
     /// nil` stay cheap; then it searches the array part. Only if the last
     /// array slot is used does the border lie in the hash part, where
     /// [`hash_search`](Self::hash_search) uses `seed` (the global seed).
+    /// [`Table::len`]'s result when it needs no search (#156): the border
+    /// at the length hint or one slot after it (an append since the last
+    /// `#`) inside the array part, or a full array part with no hash part,
+    /// or an empty table. Moves the hint as `len` would. `None` leaves the
+    /// rest to `len`.
+    #[cfg(any(test, all(not(debug_assertions), not(feature = "opcode-stats"))))]
+    #[inline(always)]
+    pub(crate) fn len_at_hint(&self) -> Option<i64> {
+        let tags = self.array_view().tags();
+        let asize = tags.len();
+        let hint = self.len_hint.get() as usize;
+        let mut limit = hint;
+        // `t[hint]` (or `hint == 0`) and `t[hint + 1]` present: one step
+        // forward, as `len`'s vicinity loop. With `t[hint]` absent `len`
+        // searches backward, which the match below leaves to it.
+        if hint < asize && tags[hint] != KEY_NIL && (hint == 0 || tags[hint - 1] != KEY_NIL) {
+            limit += 1;
+        }
+        let border = if limit == asize {
+            // Full array part (or an empty table) and no hash part.
+            if !(self.nodes.is_empty() && (asize == 0 || tags[asize - 1] != KEY_NIL)) {
+                return None;
+            }
+            asize
+        } else {
+            // `t[limit]` present and `t[limit + 1]` absent, `1 <= limit < asize`.
+            match (tags.get(limit.wrapping_sub(1)), tags.get(limit)) {
+                (Some(&present), Some(&KEY_NIL)) if present != KEY_NIL => limit,
+                _ => return None,
+            }
+        };
+        if border != hint {
+            // The hint is at most the array size, below `2^31`.
+            self.len_hint.set(border as u32);
+        }
+        Some(border as i64)
+    }
+
     pub(crate) fn len(&self, seed: u32) -> i64 {
         const MAX_VICINITY: usize = 4;
         let asize = self.array.len();
@@ -1759,7 +1887,7 @@ impl Trace for Table {
         if let Some(mt) = self.metatable {
             tracer.mark(mt);
         }
-        for &value in &self.array {
+        for value in self.array_view().collectables() {
             tracer.mark_value(value);
         }
         for node in &self.nodes {

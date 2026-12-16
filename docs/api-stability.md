@@ -6,7 +6,7 @@ This document defines what `rust-lua` guarantees under [Semantic Versioning 2.0.
 
 The semver policy applies to the public Rust API of the `rust-lua` library crate (`crates/rust-lua`):
 
-- The embedding API re-exported at the crate root: `Lua`, `LuaBuilder`, `Chunk`, `Value`, `Table`, `Function`, `Error`, `ErrorKind`, `StdLib`, `InterruptHandle`, `IntoLua`, `FromLua`, `IntoLuaMulti`, `FromLuaMulti`, and (with the `opcode-stats` feature) `OpcodeStats`, plus the version constants (`VERSION`, `LUA_VERSION`, `LUA_RELEASE`, `LUA_COPYRIGHT`).
+- The embedding API re-exported at the crate root: `Lua`, `LuaBuilder`, `Chunk`, `Value`, `Table`, `Function`, `Thread`, `AnyUserData`, `UserData`, `UserDataMethods`, `Error`, `ErrorKind`, `StdLib`, `InterruptHandle`, `IntoLua`, `FromLua`, `IntoLuaMulti`, `FromLuaMulti`, and (with the `opcode-stats` feature) `OpcodeStats`, plus the version constants (`VERSION`, `LUA_VERSION`, `LUA_RELEASE`, `LUA_COPYRIGHT`).
 - The public compiler-stage modules: `rust_lua::lex`, `rust_lua::parse`, and `rust_lua::compile`.
 - Cargo features of `rust-lua`: adding a feature or making a feature additive is a minor change; removing a feature or removing functionality from `default` features is a major (breaking) change.
 
@@ -22,7 +22,9 @@ The semver policy applies to the public Rust API of the `rust-lua` library crate
 
 ### Minimum Supported Rust Version (MSRV)
 
-Raising `package.rust-version` (currently Rust 1.85) is a **minor** release, never a patch release, and does not require a major version bump. The `test:msrv` CI job builds and tests the workspace on the declared MSRV.
+Raising `package.rust-version` (currently Rust 1.85) is a **minor** release, never a patch release, and does not require a major version bump. The `test:msrv` CI job builds and tests the library on the declared MSRV (`cargo xtask ci test --package rust-lua`).
+
+The command-line interpreter `rust-lua-cli` is not covered by this policy and has its own, higher `rust-version` (currently Rust 1.88, for the ratatui version behind its `tui` feature). The `test:msrv-cli` CI job tests it on that version.
 
 ## Not covered by semver
 
@@ -40,4 +42,4 @@ The following follow the reference Lua release (`LUA_RELEASE`, currently Lua 5.5
 - When the workspace version has the same major version as the latest release tag (for example `2.0.1` or `2.1.0` against `v2.0.0`), any unannounced breaking change fails the check.
 - When the workspace version bumps the major version (for example `2.0.0` against `v1.0.1`), `cargo-semver-checks` recognizes the planned major release.
 
-The `semver` job in `.gitlab-ci.yml` runs this check with full git history (`GIT_DEPTH: 0`) so the release tags are available, and is required on every pipeline.
+The `semver` job in `.gitlab-ci.yml` runs this check with full git history (`GIT_DEPTH: 0`) so the release tags are available, and is required in every full pipeline (`master`, `dev`, tags and API pipelines such as `gw pipeline-run`; branch pushes run only the light set, #153).

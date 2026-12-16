@@ -93,6 +93,21 @@ impl State {
             let function = self.heap.get(h)?;
             (function.func, function.closure.is_some())
         };
+        self.precall_rust_resolved(h, f, has_closure, func, nresults, status)
+    }
+
+    /// Body of [`precall_rust_fast`](Self::precall_rust_fast) when the caller
+    /// already resolved `h` from the heap (e.g. to check for `aux_wrap`, #162).
+    #[cfg_attr(not(debug_assertions), inline(always))]
+    pub(super) fn precall_rust_resolved(
+        &mut self,
+        h: crate::heap::Gc<crate::value::RustFunction>,
+        f: crate::value::RustFn,
+        has_closure: bool,
+        func: usize,
+        nresults: i32,
+        status: u16,
+    ) -> Result<(), LuaError> {
         let top = self.thread.top;
         if self.thread.stack.len() <= top + LUA_MINSTACK + super::stack::EXTRA_STACK {
             self.grow_stack(LUA_MINSTACK)?;
@@ -281,6 +296,11 @@ impl State {
         if self.thread.n_ccalls >= self.max_c_calls {
             self.check_stack(0)?; // free any use of the extra stack
             self.check_cstack()?;
+        }
+        #[cfg(all(not(debug_assertions), not(feature = "opcode-stats")))]
+        if self.call_lua_fresh(func, nresults)? {
+            self.thread.n_ccalls -= 1;
+            return Ok(());
         }
         if let Some(ci) = self.precall(func, nresults)? {
             self.thread.frames[ci].status |= cist::FRESH;

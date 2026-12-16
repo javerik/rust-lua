@@ -64,6 +64,15 @@ fn call_hook(state: &mut State, event: Event, line: Option<u32>) -> Result<(), L
 }
 
 impl State {
+    /// Whether a line or count hook is set. Only then does `luaG_traceexec`
+    /// run before each instruction, so only then is it visible that
+    /// `lvm.c` skips it for an `OP_TFORCALL` reached by `goto l_tforcall`
+    /// and an `OP_TFORLOOP` reached by `goto l_tforloop`.
+    #[inline]
+    pub(crate) fn line_or_count_hooked(&self) -> bool {
+        self.thread.hooks.mask & (MASKLINE | MASKCOUNT) != 0
+    }
+
     /// Whether the interpreter loop must check hooks before the next
     /// instruction: a line or count hook is set on the running thread, or
     /// an interrupt is pending (the `trap` of `luaV_execute`).

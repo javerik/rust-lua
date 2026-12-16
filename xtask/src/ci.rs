@@ -7,8 +7,10 @@
 
 use std::collections::BTreeSet;
 use std::fs;
+use std::io::Read;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+use std::process::{Command, Stdio};
+use std::thread;
 use std::time::{Duration, Instant};
 
 use serde_json::Value;
@@ -34,7 +36,7 @@ const SEMVER_CHECKS_SHA256: &str =
     "396c8508d973c83de52660943a057e971b586f7511c3ba695762373452b43d5b";
 
 const USAGE: &str = "\
-Usage: cargo xtask ci <check> [--coverage]
+Usage: cargo xtask ci <check> [--coverage | --package <name>]
 
 Runs one CI check and writes a JUnit report to target/junit/<check>.xml (also
 when the check fails). Exits with status 1 if the check fails.
@@ -43,34 +45,90 @@ Checks:
   fmt      cargo fmt --check: one test case per unformatted file
   clippy   cargo clippy (all targets, -D warnings): one test case per diagnostic
            and one per clean crate target; then again with the `opcode-stats`
-           feature (target/junit/clippy-opcode-stats.xml)
+           feature (target/junit/clippy-opcode-stats.xml) and with `jit`
+           (target/junit/clippy-jit.xml)
   no-std   cargo build -p rust-lua --no-default-features: the minimal set,
-           each standard library alone (`lib-*`), `libs,compiler`, and
-           `opcode-stats`, on the host and on `riscv32imc-unknown-none-elf`,
-           the ESP32-C3, which has no atomic instructions (needs
-           `rustup target add riscv32imc-unknown-none-elf`)
+           each standard library alone (`lib-*`), `libs,compiler`, `jit`, and
+           `opcode-stats`, on the host and on bare-metal 32-bit targets:
+           `riscv32imc-unknown-none-elf` (the ESP32-C3, which has no atomic
+           instructions), `riscv32imac-unknown-none-elf` and
+           `thumbv7em-none-eabihf` (needs `rustup target add` for each); also
+           `rust-lua-cli` without default features, so without `tui`
+           (target/junit/cli-no-default-features.xml)
   test     cargo nextest (JUnit from nextest, target/junit/test.xml),
            cargo test --doc (one test case per doctest, target/junit/doctest.xml)
-           and the opcode-stats tests, doctests and the recursion-depth tests
-           with that feature on (target/junit/opcode-stats.xml)
+           the opcode-stats tests, doctests and the recursion-depth tests
+           with that feature on (target/junit/opcode-stats.xml), and the
+           recursion-depth, Rust-to-Lua call, in-place built-in, metamethod
+           and protected call frame, and performance regression tests in a
+           release build, which runs the threaded interpreter
+           (target/junit/release.xml); all library tests with
+           `jit`, including the random hot-loop differential subset
+           (target/junit/jit.xml), and the depth, hot-loop, Rust-to-Lua call,
+           metamethod and protected call frame tests with `jit` in release
+           (target/junit/release-jit.xml); the
+           CLI's tests without default features (target/junit/cli-no-tui.xml)
+  qemu     build `examples/qemu-riscv32` for `riscv32imc-unknown-none-elf`
+           and run it under `qemu-system-riscv32` with a timeout
+           (target/junit/qemu.xml); first updates the `rust-lua` entry of
+           the firmware's Cargo.lock when it lags the workspace version
   semver   pinned cargo-semver-checks on `rust-lua` against the latest release
            tag (target/junit/semver.xml)
 
 Options:
   --coverage (test only)  run the tests under a pinned cargo-llvm-cov and write
            target/coverage/cobertura.xml and target/coverage/lcov.info, then
-           print the total line coverage and fail below the 95% minimum";
+           print the total line coverage and fail below the 95% minimum
+  --package <rust-lua|rust-lua-cli> (test only)  only that package's runs: the
+           library and the CLI need different minimum Rust versions, so each
+           MSRV job tests its own package";
 
-const CHECKS: &[&str] = &["fmt", "clippy", "no-std", "test", "semver"];
+const CHECKS: &[&str] = &["fmt", "clippy", "no-std", "test", "qemu", "semver"];
+
+/// Maximum wall-clock time allowed for the QEMU smoke firmware run.
+const QEMU_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// The QEMU smoke firmware: its own workspace, outside the root one, with its
+/// own `Cargo.lock`.
+const FIRMWARE_DIR: &str = "examples/qemu-riscv32";
+/// The firmware's lock file, relative to the workspace root.
+const FIRMWARE_LOCK: &str = "examples/qemu-riscv32/Cargo.lock";
+/// Brings the firmware lock's `rust-lua` entry up to the workspace version,
+/// run from the workspace root.
+const FIRMWARE_LOCK_REFRESH: [&str; 5] = [
+    "update",
+    "-p",
+    "rust-lua",
+    "--manifest-path",
+    "examples/qemu-riscv32/Cargo.toml",
+];
 
 /// The library's opt-in opcode histogram, enabled through the CLI so the
 /// whole workspace sees it. Off by default; the checks build it on top.
 const OPCODE_STATS: &str = "rust-lua-cli/opcode-stats";
+/// The opt-in hot-loop tier (#122), enabled through the CLI so both crates build with it.
+const JIT: &str = "rust-lua-cli/jit";
 
 /// The ESP32-C3's target: bare-metal RISC-V without atomic instructions
 /// (`target_has_atomic` unset), so it compiles the `portable-atomic` fallback
-/// of `crates/rust-lua/src/atomics.rs`. The `no-std` check builds it too.
+/// of `crates/rust-lua/src/atomics.rs`.
 const RISCV32IMC: &str = "riscv32imc-unknown-none-elf";
+
+/// Bare-metal RISC-V with atomic instructions (for example ESP32-C6 / RP2350
+/// Hazard3): exercises the standard `core::sync::atomic` path on 32-bit RISC-V.
+const RISCV32IMAC: &str = "riscv32imac-unknown-none-elf";
+
+/// ARM Cortex-M4F / Cortex-M7F bare-metal target with hardware floating point
+/// and 32-bit atomics.
+const THUMBV7EM: &str = "thumbv7em-none-eabihf";
+
+/// Targets built by `cargo xtask ci no-std`: `(report prefix, --target)`.
+const NO_STD_TARGETS: &[(&str, Option<&str>)] = &[
+    ("no-std", None),
+    ("no-std-riscv32imc", Some(RISCV32IMC)),
+    ("no-std-riscv32imac", Some(RISCV32IMAC)),
+    ("no-std-thumbv7em", Some(THUMBV7EM)),
+];
 
 /// Feature combinations built by `cargo xtask ci no-std` on both the host and
 /// [`RISCV32IMC`]: `(report suffix, --features argument)`.
@@ -84,8 +142,13 @@ const NO_STD_FEATURE_SETS: &[(&str, Option<&str>)] = &[
     ("lib-utf8", Some("lib-utf8")),
     ("lib-debug", Some("lib-debug")),
     ("libs-compiler", Some("libs,compiler")),
+    ("jit", Some("jit")),
     ("opcode-stats", Some("opcode-stats")),
 ];
+
+/// The packages `ci test --package` accepts. They have different minimum Rust
+/// versions (`rust-version`), so each MSRV job tests one of them (#65).
+const TEST_PACKAGES: &[&str] = &["rust-lua", "rust-lua-cli"];
 
 /// What a command line asked for.
 #[derive(Debug, PartialEq)]
@@ -93,6 +156,8 @@ struct Options {
     check: String,
     /// Run the `test` check under `cargo llvm-cov`.
     coverage: bool,
+    /// Run only this package's part of the `test` check.
+    package: Option<String>,
 }
 
 impl Options {
@@ -105,17 +170,24 @@ impl Options {
         if !CHECKS.contains(&check.as_str()) {
             return Err(failure());
         }
+        let mut options = Options {
+            check: check.clone(),
+            coverage: false,
+            package: None,
+        };
         match rest {
-            [] => Ok(Options {
-                check: check.clone(),
-                coverage: false,
-            }),
-            [flag] if flag == "--coverage" && check == "test" => Ok(Options {
-                check: check.clone(),
-                coverage: true,
-            }),
-            _ => Err(failure()),
+            [] => {}
+            [flag] if flag == "--coverage" && check == "test" => options.coverage = true,
+            [flag, package]
+                if flag == "--package"
+                    && check == "test"
+                    && TEST_PACKAGES.contains(&package.as_str()) =>
+            {
+                options.package = Some(package.clone());
+            }
+            _ => return Err(failure()),
         }
+        Ok(options)
     }
 }
 
@@ -144,11 +216,16 @@ pub fn run(args: Vec<String>) -> Result<bool, String> {
                     "clippy-opcode-stats".to_string(),
                     clippy("clippy-opcode-stats", &["--features", OPCODE_STATS]),
                 ),
+                // `opcode-stats` turns the hot-loop tier off, so lint it on its own (#126).
+                (
+                    "clippy-jit".to_string(),
+                    clippy("clippy-jit", &["--features", JIT]),
+                ),
             ]
         }
         "no-std" => {
             let mut reports = Vec::new();
-            for (prefix, target) in [("no-std", None), ("no-std-riscv32imc", Some(RISCV32IMC))] {
+            for &(prefix, target) in NO_STD_TARGETS {
                 for &(suffix, feature_list) in NO_STD_FEATURE_SETS {
                     let check = if suffix.is_empty() {
                         prefix.to_string()
@@ -165,52 +242,36 @@ pub fn run(args: Vec<String>) -> Result<bool, String> {
                     reports.push((check, report));
                 }
             }
+            // Not `no_std`, but a build without default features too: the CLI
+            // without `tui` must keep building (#65).
+            let check = "cli-no-default-features";
+            let args = [
+                "build",
+                "-p",
+                "rust-lua-cli",
+                "--no-default-features",
+                "--locked",
+                "--message-format=json",
+            ];
+            reports.push((check.to_string(), cargo_json(&root, check, &args)));
             reports
         }
         "test" => {
-            let nextest = nextest(&root, &junit_dir.join("test.xml"), options.coverage);
-            let doctests = libtest(
+            let package = options.package.as_deref();
+            let nextest = nextest(
                 &root,
-                "doctest",
-                &[
-                    "test",
-                    "--workspace",
-                    "--doc",
-                    "--locked",
-                    "--",
-                    "--color",
-                    "never",
-                ],
+                &junit_dir.join("test.xml"),
+                package,
+                options.coverage,
             );
-            // The histogram's own tests and doctests (named `*stats*` or
-            // `*opcode*`), and the recursion limits, which must still fit a
-            // 2 MiB thread with the counting in `execute`.
-            let opcode_stats = libtest(
-                &root,
-                "opcode-stats",
-                &[
-                    "test",
-                    "-p",
-                    "rust-lua",
-                    "-p",
-                    "rust-lua-cli",
-                    "--features",
-                    OPCODE_STATS,
-                    "--locked",
-                    "--",
-                    "--color",
-                    "never",
-                    "stats",
-                    "opcode",
-                    "depth",
-                ],
-            );
-            vec![
-                ("test".to_string(), nextest),
-                ("doctest".to_string(), doctests),
-                ("opcode-stats".to_string(), opcode_stats),
-            ]
+            let mut reports = vec![("test".to_string(), nextest)];
+            for (name, args) in test_runs(package) {
+                let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                reports.push((name.to_string(), libtest(&root, name, &args)));
+            }
+            reports
         }
+        "qemu" => vec![("qemu".to_string(), qemu(&root))],
         "semver" => vec![("semver".to_string(), semver(&root))],
         _ => unreachable!("parsed above"),
     };
@@ -541,26 +602,156 @@ fn is_summary(message: &str) -> bool {
 // ---------------------------------------------------------------------------
 // test: nextest and doctests
 
+/// The cargo test runs of the `test` check after nextest: `(report name, arguments)`.
+///
+/// With `package` (`ci test --package`), only that package's runs: the library's on its
+/// MSRV and the CLI's on its own, which is higher (#65).
+fn test_runs(package: Option<&str>) -> Vec<(&'static str, Vec<String>)> {
+    let library = package.is_none_or(|name| name == "rust-lua");
+    let cli = package.is_none_or(|name| name == "rust-lua-cli");
+    // The packages a run tests: the given one, else `all`.
+    let select = |all: &[&str]| -> Vec<String> {
+        match package {
+            Some(name) => vec!["-p".to_string(), name.to_string()],
+            None => all.iter().map(|arg| (*arg).to_string()).collect(),
+        }
+    };
+    let strings =
+        |args: &[&str]| -> Vec<String> { args.iter().map(|arg| (*arg).to_string()).collect() };
+    let mut runs = Vec::new();
+    // The CLI is a binary crate, without doctests.
+    if library {
+        let mut args = strings(&["test"]);
+        args.extend(select(&["--workspace"]));
+        args.extend(strings(&["--doc", "--locked", "--", "--color", "never"]));
+        runs.push(("doctest", args));
+    }
+    // The histogram's own tests and doctests (named `*stats*` or `*opcode*`), and the
+    // recursion limits, which must still fit a 2 MiB thread with the counting in `execute`.
+    let mut args = strings(&["test"]);
+    args.extend(select(&["-p", "rust-lua", "-p", "rust-lua-cli"]));
+    args.push("--features".to_string());
+    args.push(match package {
+        Some(name) => format!("{name}/opcode-stats"),
+        None => OPCODE_STATS.to_string(),
+    });
+    args.extend(strings(&[
+        "--locked", "--", "--color", "never", "stats", "opcode", "depth",
+    ]));
+    runs.push(("opcode-stats", args));
+    if library {
+        // The direct-threaded interpreter (`vm/threaded.rs`) only exists without debug
+        // assertions, so the debug runs above never execute it. Run in release the
+        // recursion-depth tests, which include the constant-stack check of its slow paths
+        // (#128), the tests of its entry for Lua functions called from Rust (#116), of the
+        // built-ins it runs in place (#149), of the metamethods (#150) and protected calls
+        // (#159) it runs as frames of its own, the coroutine tests, whose yields and resumes
+        // it shortens (#161), and the performance regression tests, some of which overflow
+        // the Rust stack only when a handler's tail call is lost in an optimized build (#152).
+        runs.push((
+            "release",
+            strings(&[
+                "test",
+                "-p",
+                "rust-lua",
+                "--lib",
+                "--release",
+                "--locked",
+                "--",
+                "--color",
+                "never",
+                "depth",
+                "rust_calls",
+                "fast_fns",
+                "metamethod_frames",
+                "pcall_frames",
+                "coroutine",
+                "perf_regressions",
+            ]),
+        ));
+        // Every library test with the hot-loop tier on (#126): the recursion-depth,
+        // memory-limit and coroutine tests, and the fixed-seed random differential subset
+        // in `hotloop_fuzz.rs`, which compares each program with the tier off and on.
+        runs.push((
+            "jit",
+            strings(&[
+                "test",
+                "-p",
+                "rust-lua",
+                "--lib",
+                "--features",
+                "jit",
+                "--locked",
+                "--",
+                "--color",
+                "never",
+            ]),
+        ));
+        // The hot-loop tier's backedge paths in the threaded interpreter, which only
+        // exists in release builds, its entry for Lua functions called from Rust (#116),
+        // the frames it pushes for metamethods (#150) and protected calls (#159), and its
+        // yields and resumes (#161).
+        runs.push((
+            "release-jit",
+            strings(&[
+                "test",
+                "-p",
+                "rust-lua",
+                "--lib",
+                "--release",
+                "--features",
+                "jit",
+                "--locked",
+                "--",
+                "--color",
+                "never",
+                "depth",
+                "hotloop",
+                "rust_calls",
+                "metamethod_frames",
+                "pcall_frames",
+                "coroutine",
+            ]),
+        ));
+    }
+    if cli {
+        // The CLI without its default features: `--tui` is then a usage error (#65).
+        runs.push((
+            "cli-no-tui",
+            strings(&[
+                "test",
+                "-p",
+                "rust-lua-cli",
+                "--no-default-features",
+                "--locked",
+                "--",
+                "--color",
+                "never",
+            ]),
+        ));
+    }
+    runs
+}
+
 /// Runs the tests with cargo-nextest (profile `ci`, see `.config/nextest.toml`)
-/// and moves its JUnit report to `report`. With `coverage`, the run goes through
+/// and moves its JUnit report to `report`: the workspace's tests, or `package`'s.
+/// With `coverage` (always the whole workspace), the run goes through
 /// `cargo llvm-cov`, also writes `target/coverage/{cobertura.xml,lcov.info}`,
 /// prints the total line coverage and fails the check when it is below
 /// [`coverage::MIN_COVERAGE`].
-fn nextest(root: &Path, report: &Path, coverage: bool) -> Report {
+fn nextest(root: &Path, report: &Path, package: Option<&str>, coverage: bool) -> Report {
     let written = target_dir(root).join("nextest/ci/junit.xml");
     let _ = fs::remove_file(&written);
     if coverage {
         return nextest_covered(root, report, &written);
     }
 
-    let args = [
-        "nextest",
-        "run",
-        "--workspace",
-        "--profile",
-        "ci",
-        "--locked",
-    ];
+    let mut args = vec!["nextest", "run"];
+    match package {
+        Some(name) => args.extend(["-p", name]),
+        None => args.push("--workspace"),
+    }
+    args.extend(["--profile", "ci", "--locked"]);
     let what = command_line("cargo", &args);
     let mut cmd = match nextest_command(root) {
         Ok(cmd) => cmd,
@@ -750,6 +941,346 @@ fn parse_libtest(stdout: &str, classname: &str) -> Vec<Case> {
 }
 
 // ---------------------------------------------------------------------------
+// qemu: bare-metal riscv32imc smoke firmware under qemu-system-riscv32
+
+/// Builds `examples/qemu-riscv32` in release mode and executes it under
+/// `qemu-system-riscv32 -machine virt -bios none -nographic` with a timeout.
+fn qemu(root: &Path) -> Report {
+    if let Err(suite) = refresh_firmware_lock(root) {
+        return Report::Suite(suite);
+    }
+    let firmware_dir = root.join(FIRMWARE_DIR);
+    let firmware_target = target_dir(root).join("qemu-riscv32");
+    let target_dir_arg = firmware_target.to_string_lossy().into_owned();
+    let build_args = [
+        "build",
+        "--release",
+        "--locked",
+        "--target",
+        RISCV32IMC,
+        "--target-dir",
+        &target_dir_arg,
+    ];
+    let build_what = command_line("cargo", &build_args);
+    let mut build_cmd = cargo(&firmware_dir);
+    build_cmd.args(build_args);
+    let build_run = match run_command(&mut build_cmd, true) {
+        Ok(run) => run,
+        Err(e) => return Report::Suite(tool_failure("qemu", &build_what, e)),
+    };
+    if !build_run.success {
+        let output = strip_ansi(&build_run.output());
+        let mut suite = Suite::new("qemu");
+        suite.push(
+            Case::failed(
+                "qemu",
+                &build_what,
+                firmware_build_failure(&build_what, &output),
+                output,
+            )
+            .with_time(build_run.elapsed),
+        );
+        return Report::Suite(suite);
+    }
+
+    let elf = firmware_target
+        .join(RISCV32IMC)
+        .join("release/qemu-riscv32");
+    let elf_arg = elf.to_string_lossy().into_owned();
+    let qemu_args = [
+        "-machine",
+        "virt",
+        "-bios",
+        "none",
+        "-nographic",
+        "-kernel",
+        &elf_arg,
+    ];
+    let qemu_what = command_line("qemu-system-riscv32", &qemu_args);
+
+    let run = match run_with_timeout("qemu-system-riscv32", &qemu_args, root, QEMU_TIMEOUT) {
+        Ok(run) => run,
+        Err(e) => return Report::Suite(tool_failure("qemu", &qemu_what, e)),
+    };
+    print!("{}", run.stdout);
+    eprint!("{}", run.stderr);
+
+    let mut suite = parse_qemu_output(&run.stdout, &run.stderr, run.elapsed);
+    if run.timed_out {
+        suite.push(
+            Case::failed(
+                "qemu",
+                "timeout",
+                format!("QEMU timed out after {}s", QEMU_TIMEOUT.as_secs()),
+                strip_ansi(&run.output()),
+            )
+            .with_time(run.elapsed),
+        );
+    } else if !run.success && suite.failures() == 0 {
+        suite.push(
+            Case::failed(
+                "qemu",
+                &qemu_what,
+                format!("QEMU exited with failure ({})", run.exit_description),
+                strip_ansi(&run.output()),
+            )
+            .with_time(run.elapsed),
+        );
+    }
+    Report::Suite(suite)
+}
+
+/// Brings the `rust-lua` entry of the firmware's `Cargo.lock` up to the
+/// workspace version before the `--locked` firmware build (#143).
+///
+/// The firmware is its own workspace, so a version bump updates the root
+/// `Cargo.lock` but leaves the firmware's entry for its path dependency
+/// behind, and cargo then refuses the `--locked` build. When the two versions
+/// differ, `cargo update -p rust-lua` rewrites only that entry: the
+/// third-party pins stay, and the `--locked` build still checks them. The file
+/// is left updated so a local run can commit it. The update runs without
+/// `--offline`, because a fresh cargo home (a CI runner) has no registry index
+/// to resolve the locked packages from. When either version cannot be read,
+/// nothing happens and the build reports the problem.
+fn refresh_firmware_lock(root: &Path) -> Result<(), Suite> {
+    let (Ok(manifest), Ok(lock)) = (
+        fs::read_to_string(root.join("Cargo.toml")),
+        fs::read_to_string(root.join(FIRMWARE_LOCK)),
+    ) else {
+        return Ok(());
+    };
+    let (Some(workspace), Some(locked)) = (
+        workspace_version(&manifest),
+        locked_version(&lock, "rust-lua"),
+    ) else {
+        return Ok(());
+    };
+    if workspace == locked {
+        return Ok(());
+    }
+    eprintln!(
+        "{FIRMWARE_LOCK} records rust-lua {locked}, the workspace is at {workspace}: updating it"
+    );
+    let what = command_line("cargo", &FIRMWARE_LOCK_REFRESH);
+    let mut cmd = cargo(root);
+    cmd.args(FIRMWARE_LOCK_REFRESH);
+    let run = run_command(&mut cmd, true).map_err(|e| tool_failure("qemu", &what, e))?;
+    if !run.success {
+        return Err(finish(Suite::new("qemu"), "qemu", &what, &run));
+    }
+    eprintln!("note: updated {FIRMWARE_LOCK} to rust-lua {workspace}; commit it");
+    Ok(())
+}
+
+/// The failure message of the firmware build. When cargo had to change the
+/// firmware's lock file but `--locked` forbade it (for example after a change
+/// to `rust-lua`'s own dependencies), it names the command that updates it.
+fn firmware_build_failure(what: &str, output: &str) -> String {
+    if output.contains("cannot update the lock file") {
+        format!(
+            "{what} failed: {FIRMWARE_LOCK} is out of date; run `{}` and commit it",
+            command_line("cargo", &FIRMWARE_LOCK_REFRESH)
+        )
+    } else {
+        format!("{what} failed")
+    }
+}
+
+/// `[workspace.package] version` of the root `Cargo.toml`: the version every
+/// workspace crate inherits, and the one `build:cli` checks a release tag
+/// against.
+fn workspace_version(manifest: &str) -> Option<&str> {
+    let mut in_section = false;
+    for line in manifest.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_section = line == "[workspace.package]";
+        } else if in_section {
+            if let Some(version) = toml_string(line, "version") {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+/// The `version` that a `Cargo.lock` records for `package` (its first
+/// `[[package]]` entry of that name).
+fn locked_version<'a>(lock: &'a str, package: &str) -> Option<&'a str> {
+    let mut in_package = false;
+    for line in lock.lines().map(str::trim) {
+        if line.starts_with('[') {
+            in_package = false;
+        } else if let Some(name) = toml_string(line, "name") {
+            in_package = name == package;
+        } else if in_package {
+            if let Some(version) = toml_string(line, "version") {
+                return Some(version);
+            }
+        }
+    }
+    None
+}
+
+/// The value of a `key = "value"` TOML line (trimmed), or `None` when the
+/// line sets another key or a value that is not a basic string.
+fn toml_string<'a>(line: &'a str, key: &str) -> Option<&'a str> {
+    let value = line
+        .strip_prefix(key)?
+        .trim_start()
+        .strip_prefix('=')?
+        .trim_start()
+        .strip_prefix('"')?;
+    value.find('"').map(|end| &value[..end])
+}
+
+struct TimedRun {
+    success: bool,
+    timed_out: bool,
+    exit_description: String,
+    stdout: String,
+    stderr: String,
+    elapsed: Duration,
+}
+
+impl TimedRun {
+    fn output(&self) -> String {
+        format!("{}{}", self.stdout, self.stderr)
+    }
+}
+
+/// Spawns `program` with null stdin, piped stdout/stderr drained on helper
+/// threads, and kills it if it does not finish within `timeout`.
+fn run_with_timeout(
+    program: &str,
+    args: &[&str],
+    cwd: &Path,
+    timeout: Duration,
+) -> Result<TimedRun, String> {
+    let start = Instant::now();
+    let mut child = Command::new(program)
+        .current_dir(cwd)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("cannot run `{program}`: {e}"))?;
+
+    let mut stdout_pipe = child.stdout.take().expect("piped stdout");
+    let mut stderr_pipe = child.stderr.take().expect("piped stderr");
+    let stdout_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stdout_pipe.read_to_end(&mut buf);
+        buf
+    });
+    let stderr_thread = thread::spawn(move || {
+        let mut buf = Vec::new();
+        let _ = stderr_pipe.read_to_end(&mut buf);
+        buf
+    });
+
+    let mut timed_out = false;
+    let status = loop {
+        if let Some(status) = child
+            .try_wait()
+            .map_err(|e| format!("cannot poll `{program}`: {e}"))?
+        {
+            break status;
+        }
+        if start.elapsed() >= timeout {
+            timed_out = true;
+            let _ = child.kill();
+            break child
+                .wait()
+                .map_err(|e| format!("cannot wait for killed `{program}`: {e}"))?;
+        }
+        thread::sleep(Duration::from_millis(25));
+    };
+
+    let stdout_bytes = stdout_thread.join().unwrap_or_default();
+    let stderr_bytes = stderr_thread.join().unwrap_or_default();
+
+    Ok(TimedRun {
+        success: !timed_out && status.success(),
+        timed_out,
+        exit_description: status.to_string(),
+        stdout: String::from_utf8_lossy(&stdout_bytes).into_owned(),
+        stderr: String::from_utf8_lossy(&stderr_bytes).into_owned(),
+        elapsed: start.elapsed(),
+    })
+}
+
+/// Parses structured `[qemu-riscv32]` UART lines into a JUnit [`Suite`].
+fn parse_qemu_output(stdout: &str, stderr: &str, elapsed: Duration) -> Suite {
+    let mut suite = Suite::new("qemu");
+    let mut saw_summary = false;
+    let mut summary_passed = 0usize;
+    let mut summary_failed = 0usize;
+
+    for raw in stdout.lines() {
+        let line = raw.trim_end_matches('\r');
+        let Some(rest) = line.strip_prefix("[qemu-riscv32] ") else {
+            continue;
+        };
+        if let Some(name) = rest.strip_prefix("PASS ") {
+            suite.push(Case::passed("qemu", name.trim()));
+        } else if let Some(fail) = rest.strip_prefix("FAIL ") {
+            let (name, reason) = fail
+                .split_once(": ")
+                .unwrap_or((fail.trim(), "firmware test failed"));
+            suite.push(Case::failed("qemu", name.trim(), reason, line));
+        } else if let Some(panic_msg) = rest.strip_prefix("PANIC: ") {
+            suite.push(Case::failed(
+                "qemu",
+                "panic",
+                panic_msg,
+                format!("{stdout}{stderr}"),
+            ));
+        } else if let Some(summary) = rest.strip_prefix("SUMMARY ") {
+            if let Some((passed_part, failed_part)) = summary.split_once(" passed, ") {
+                if let (Ok(p), Ok(f)) = (
+                    passed_part.trim().parse::<usize>(),
+                    failed_part
+                        .trim_end_matches(" failed")
+                        .trim()
+                        .parse::<usize>(),
+                ) {
+                    saw_summary = true;
+                    summary_passed = p;
+                    summary_failed = f;
+                }
+            }
+        }
+    }
+
+    if !saw_summary {
+        suite.push(
+            Case::failed(
+                "qemu",
+                "summary",
+                "firmware did not print a completion summary",
+                strip_ansi(&format!("{stdout}{stderr}")),
+            )
+            .with_time(elapsed),
+        );
+    } else if (summary_passed == 0 || summary_failed != 0) && suite.failures() == 0 {
+        suite.push(
+            Case::failed(
+                "qemu",
+                "summary",
+                format!(
+                    "unexpected firmware summary: {summary_passed} passed, {summary_failed} failed"
+                ),
+                strip_ansi(&format!("{stdout}{stderr}")),
+            )
+            .with_time(elapsed),
+        );
+    }
+
+    suite
+}
+
+// ---------------------------------------------------------------------------
 // semver: pinned cargo-semver-checks against the latest release tag
 
 /// Checks `rust-lua` for semver violations against the latest release tag.
@@ -926,6 +1457,7 @@ mod tests {
             Ok(Options {
                 check: "test".to_string(),
                 coverage: false,
+                package: None,
             })
         );
         assert_eq!(
@@ -933,6 +1465,15 @@ mod tests {
             Ok(Options {
                 check: "test".to_string(),
                 coverage: true,
+                package: None,
+            })
+        );
+        assert_eq!(
+            Options::parse(&args(&["qemu"])),
+            Ok(Options {
+                check: "qemu".to_string(),
+                coverage: false,
+                package: None,
             })
         );
         assert_eq!(
@@ -940,14 +1481,73 @@ mod tests {
             Ok(Options {
                 check: "semver".to_string(),
                 coverage: false,
+                package: None,
             })
         );
         // Only the test check covers code.
         assert!(Options::parse(&args(&["fmt", "--coverage"])).is_err());
+        assert!(Options::parse(&args(&["qemu", "--coverage"])).is_err());
         assert!(Options::parse(&args(&["semver", "--coverage"])).is_err());
         assert!(Options::parse(&args(&["test", "--coverage", "--coverage"])).is_err());
         assert!(Options::parse(&args(&["coverage"])).is_err());
         assert!(Options::parse(&[]).is_err());
+    }
+
+    #[test]
+    fn options_parse_the_package_of_the_test_check() {
+        assert_eq!(
+            Options::parse(&args(&["test", "--package", "rust-lua-cli"])),
+            Ok(Options {
+                check: "test".to_string(),
+                coverage: false,
+                package: Some("rust-lua-cli".to_string()),
+            })
+        );
+        assert!(Options::parse(&args(&["test", "--package", "rust-lua"])).is_ok());
+        // Only the workspace's two crates, only for `test`, and not with coverage.
+        assert!(Options::parse(&args(&["test", "--package", "xtask"])).is_err());
+        assert!(Options::parse(&args(&["test", "--package"])).is_err());
+        assert!(Options::parse(&args(&["clippy", "--package", "rust-lua"])).is_err());
+        assert!(Options::parse(&args(&["test", "--coverage", "--package", "rust-lua"])).is_err());
+    }
+
+    #[test]
+    fn test_runs_split_by_package() {
+        let names = |package: Option<&str>| -> Vec<&str> {
+            test_runs(package).iter().map(|(name, _)| *name).collect()
+        };
+        let library = ["doctest", "opcode-stats", "release", "jit", "release-jit"];
+        assert_eq!(names(None), [&library[..], &["cli-no-tui"]].concat());
+        assert_eq!(names(Some("rust-lua")), library);
+        assert_eq!(names(Some("rust-lua-cli")), ["opcode-stats", "cli-no-tui"]);
+
+        let args = |package: Option<&str>, name: &str| -> String {
+            let runs = test_runs(package);
+            let (_, args) = runs.iter().find(|(run, _)| *run == name).unwrap();
+            args.join(" ")
+        };
+        assert_eq!(
+            args(None, "doctest"),
+            "test --workspace --doc --locked -- --color never"
+        );
+        assert_eq!(
+            args(Some("rust-lua"), "doctest"),
+            "test -p rust-lua --doc --locked -- --color never"
+        );
+        assert_eq!(
+            args(None, "opcode-stats"),
+            "test -p rust-lua -p rust-lua-cli --features rust-lua-cli/opcode-stats --locked \
+             -- --color never stats opcode depth"
+        );
+        assert_eq!(
+            args(Some("rust-lua"), "opcode-stats"),
+            "test -p rust-lua --features rust-lua/opcode-stats --locked \
+             -- --color never stats opcode depth"
+        );
+        assert_eq!(
+            args(Some("rust-lua-cli"), "cli-no-tui"),
+            "test -p rust-lua-cli --no-default-features --locked -- --color never"
+        );
     }
 
     #[test]
@@ -978,6 +1578,18 @@ mod tests {
                 "--message-format=json",
             ])
         );
+        let targets: Vec<Option<&str>> = NO_STD_TARGETS.iter().map(|&(_, t)| t).collect();
+        for expected in [
+            None,
+            Some("riscv32imc-unknown-none-elf"),
+            Some("riscv32imac-unknown-none-elf"),
+            Some("thumbv7em-none-eabihf"),
+        ] {
+            assert!(
+                targets.contains(&expected),
+                "missing no-std target {expected:?}"
+            );
+        }
         let features: Vec<Option<&str>> = NO_STD_FEATURE_SETS.iter().map(|&(_, f)| f).collect();
         for expected in [
             None,
@@ -989,6 +1601,7 @@ mod tests {
             Some("lib-utf8"),
             Some("lib-debug"),
             Some("libs,compiler"),
+            Some("jit"),
             Some("opcode-stats"),
         ] {
             assert!(
@@ -1211,5 +1824,127 @@ Failed in:
             }
         );
         assert!(parse_semver_failures("Summary no semver update required\n").is_empty());
+    }
+
+    #[test]
+    fn parses_qemu_firmware_output() {
+        let ok_out = "\
+[qemu-riscv32] boot riscv32imc-unknown-none-elf\r\n\
+[qemu-riscv32] PASS integer_keys\r\n\
+[qemu-riscv32] PASS memory_limit\r\n\
+[qemu-riscv32] METRIC ram_summary total_used_peak=140000B\r\n\
+[qemu-riscv32] SUMMARY 2 passed, 0 failed\r\n";
+        let suite = parse_qemu_output(ok_out, "", Duration::from_millis(250));
+        assert_eq!(suite.failures(), 0);
+        assert_eq!(suite.cases.len(), 2);
+        assert_eq!(suite.cases[0], Case::passed("qemu", "integer_keys"));
+        assert_eq!(suite.cases[1], Case::passed("qemu", "memory_limit"));
+
+        let fail_out = "\
+[qemu-riscv32] PASS integer_keys\n\
+[qemu-riscv32] FAIL string_pack: stdout mismatch\n\
+[qemu-riscv32] SUMMARY 1 passed, 1 failed\n";
+        let suite = parse_qemu_output(fail_out, "", Duration::from_millis(100));
+        assert_eq!(suite.failures(), 1);
+        assert_eq!(suite.cases.len(), 2);
+        assert_eq!(suite.cases[1].name, "string_pack");
+        assert!(suite.cases[1].is_failure());
+
+        let truncated = "[qemu-riscv32] PASS integer_keys\n";
+        let suite = parse_qemu_output(truncated, "qemu aborted\n", Duration::from_millis(50));
+        assert_eq!(suite.failures(), 1);
+        assert_eq!(suite.cases.last().unwrap().name, "summary");
+
+        let panic_out = "[qemu-riscv32] PANIC: out of memory\n";
+        let suite = parse_qemu_output(panic_out, "", Duration::from_millis(50));
+        assert!(suite.failures() >= 1);
+        assert!(
+            suite
+                .cases
+                .iter()
+                .any(|c| c.name == "panic" && c.is_failure())
+        );
+    }
+
+    #[test]
+    fn reads_the_workspace_package_version() {
+        let manifest = r#"[workspace]
+resolver = "3"
+members = ["crates/rust-lua", "crates/rust-lua-cli", "xtask"]
+exclude = ["examples/qemu-riscv32"]
+
+[package]
+version = "9.9.9"
+
+[workspace.package]
+edition = "2024"
+version = "2.1.0" # bumped by a release
+rust-version = "1.85"
+
+[workspace.dependencies]
+version = "0.0.1"
+"#;
+        assert_eq!(workspace_version(manifest), Some("2.1.0"));
+        assert_eq!(workspace_version("[package]\nversion = \"1.0.0\"\n"), None);
+        assert_eq!(
+            workspace_version("[workspace.package]\nversion.workspace = true\n"),
+            None
+        );
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let manifest = fs::read_to_string(root.join("Cargo.toml")).unwrap();
+        assert!(workspace_version(&manifest).is_some());
+    }
+
+    #[test]
+    fn reads_a_locked_package_version() {
+        let lock = r#"# This file is automatically @generated by Cargo.
+# It is not intended for manual editing.
+version = 4
+
+[[package]]
+name = "riscv-rt"
+version = "0.18.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+dependencies = [
+ "rust-lua",
+]
+
+[[package]]
+name = "rust-lua"
+version = "2.0.0"
+dependencies = [
+ "libm",
+ "portable-atomic",
+]
+
+[[package]]
+name = "rust-lua-cli"
+version = "2.0.3"
+"#;
+        assert_eq!(locked_version(lock, "rust-lua"), Some("2.0.0"));
+        assert_eq!(locked_version(lock, "rust-lua-cli"), Some("2.0.3"));
+        assert_eq!(locked_version(lock, "riscv-rt"), Some("0.18.0"));
+        assert_eq!(locked_version(lock, "libm"), None);
+        assert_eq!(locked_version("version = 4\n", "rust-lua"), None);
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("..");
+        let lock = fs::read_to_string(root.join(FIRMWARE_LOCK)).unwrap();
+        assert!(locked_version(&lock, "rust-lua").is_some());
+    }
+
+    #[test]
+    fn firmware_build_failure_names_the_lock_refresh() {
+        let what = "cargo build --release --locked";
+        assert_eq!(
+            firmware_build_failure(what, "error[E0425]: cannot find value `x`\n"),
+            "cargo build --release --locked failed"
+        );
+        let stale = "error: cannot update the lock file /work/examples/qemu-riscv32/Cargo.lock \
+            because --locked was passed to prevent this\n";
+        assert_eq!(
+            firmware_build_failure(what, stale),
+            "cargo build --release --locked failed: examples/qemu-riscv32/Cargo.lock is out of \
+             date; run `cargo update -p rust-lua --manifest-path \
+             examples/qemu-riscv32/Cargo.toml` and commit it"
+        );
     }
 }

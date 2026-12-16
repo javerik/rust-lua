@@ -229,6 +229,9 @@ impl Heap {
         let interned = &mut self.interned;
         freed += self.strings.sweep_young_with(
             |_, obj, color, age| {
+                if *color == Color::Fixed {
+                    return false;
+                }
                 if color.is_white() {
                     debug_assert!(!age.is_old() && *color == white.other_white());
                     return !age.is_old();
@@ -337,6 +340,9 @@ impl Heap {
         let interned = &mut self.interned;
         freed += self.strings.sweep_with(
             |_, _, color, age| {
+                if *color == Color::Fixed {
+                    return false;
+                }
                 if color.is_white() {
                     return true;
                 }
@@ -556,6 +562,7 @@ mod tests {
             threads: &[],
             extra: &[],
             running: None,
+            shrink_stack_max: None,
         }
     }
 

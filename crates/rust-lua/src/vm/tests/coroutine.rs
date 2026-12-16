@@ -392,3 +392,121 @@ print(coroutine.close(co2))"###,
         None,
     );
 }
+
+/// Loops inside coroutines, which grow the register window at their first
+/// backward jump and continue in the threaded interpreter (#118): numeric,
+/// `while`, `repeat` and generic `for` loops that yield, an error inside a
+/// loop, `coroutine.close` with a pending to-be-closed variable, and a loop
+/// in a coroutine resumed from another coroutine's loop.
+#[test]
+fn loops_inside_coroutines() {
+    check_cli(
+        r###"local gen = coroutine.wrap(function(n) for i = 1, n do coroutine.yield(i * i) end return "done" end)
+local t = "" for _ = 1, 6 do t = t .. tostring(gen(5)) .. " " end
+print(t)
+local co = coroutine.create(function(a)
+  local s = 0
+  while true do s = s + a; if s > 50 then break end; a = coroutine.yield(s) end
+  repeat s = s - 7 until s < 10
+  return "end", s
+end)
+local out = ""
+local ok, v = coroutine.resume(co, 3)
+while coroutine.status(co) ~= "dead" do out = out .. v .. ","; ok, v = coroutine.resume(co, v + 1) end
+print(out, ok, v)
+local keys = coroutine.wrap(function(tab)
+  local n = 0
+  for k, x in pairs(tab) do n = n + x; coroutine.yield(k) end
+  for i, x in ipairs({10, 20, 30}) do n = n + i * x end
+  return n
+end)
+local seen = 0
+local r = keys({a = 1, b = 2, c = 3})
+while type(r) == "string" do seen = seen + 1; r = keys() end
+print(seen, r)
+local bad = coroutine.wrap(function() local s = 0 for i = 1, 1000 do s = s + i; if i == 600 then error("at " .. s) end end end)
+print(pcall(bad))
+local closed = {}
+local cl = coroutine.create(function()
+  local x <close> = setmetatable({}, {__close = function() closed[#closed + 1] = "closed" end})
+  for i = 1, 10 do coroutine.yield(i) end
+end)
+coroutine.resume(cl); coroutine.resume(cl)
+print(coroutine.close(cl), closed[1], coroutine.status(cl))
+local outer = coroutine.wrap(function()
+  local inner = coroutine.wrap(function() local s = 0 for i = 1, 300 do s = s + i end coroutine.yield(s) end)
+  local s = 0 for i = 1, 200 do s = s + i end
+  coroutine.yield(s + inner())
+end)
+print(outer())"###,
+        "1 4 9 16 25 done \n3,7,15,31,\ttrue\tend\n3\t146\nfalse\tstdin:24: at 180300\ntrue\tclosed\tdead\n65250\n",
+        None,
+    );
+}
+
+/// Suspended coroutines that grew their stacks (for a 100-iteration loop's
+/// threaded register window, or a deep call) shrink them on non-emergency
+/// collections in both generational and incremental modes (#154), so the
+/// 100-iteration case stays within 10% of the short-function case, and
+/// resuming a shrunk coroutine still works and regrows its window when needed.
+#[test]
+fn suspended_coroutines_shrink_stacks() {
+    let measure = |mode: &str, body: &str| -> f64 {
+        let src = alloc::format!(
+            r#"collectgarbage("{mode}")
+local t = {{}}
+for i = 1, 2000 do
+  local co = coroutine.create(function() {body} end)
+  local ok = coroutine.resume(co)
+  assert(ok)
+  t[i] = co
+end
+collectgarbage()
+collectgarbage()
+local kib = collectgarbage("count")
+-- Resume a sample after shrinking to verify parked frames and window regrowth.
+for i = 1, 20 do
+  local ok, v = coroutine.resume(t[i], i)
+  assert(ok and v == i)
+end
+print(kib)"#
+        );
+        let outcome = super::run_mode(&src, super::GcMode::Normal, |_| {});
+        assert_eq!(outcome.error, None, "mode={mode}");
+        outcome
+            .output
+            .trim()
+            .parse::<f64>()
+            .expect("numeric collectgarbage count")
+    };
+
+    let short_body = "local x = coroutine.yield(); return x";
+    let loop_body =
+        "local s = 0; for j = 1, 100 do s = s + j end; local x = coroutine.yield(s); return x";
+
+    for mode in ["generational", "incremental"] {
+        let short_kib = measure(mode, short_body);
+        let loop_kib = measure(mode, loop_body);
+        assert!(
+            loop_kib <= short_kib * 1.10 && short_kib <= loop_kib * 1.10,
+            "mode={mode}: loop_kib={loop_kib:.1} KiB vs short_kib={short_kib:.1} KiB (ratio {:.3})",
+            loop_kib / short_kib
+        );
+    }
+
+    // Also verify deep-stack coroutines shrink and survive gc_stress / step_stress.
+    check_cli(
+        r###"local function deep(n)
+  if n == 0 then return coroutine.yield("bottom") end
+  return deep(n - 1) + 1
+end
+local co = coroutine.create(function() return deep(80) end)
+local ok, v = coroutine.resume(co)
+collectgarbage()
+collectgarbage()
+local ok2, v2 = coroutine.resume(co, 10)
+print(ok, v, ok2, v2)"###,
+        "true\tbottom\ttrue\t90\n",
+        None,
+    );
+}

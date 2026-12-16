@@ -26,6 +26,11 @@ pub(crate) const BASIC_STACK_SIZE: usize = 2 * LUA_MINSTACK;
 /// (`STACKERRSPACE`).
 const STACK_ERR_SPACE: usize = 200;
 
+/// Stack allocation length (including [`EXTRA_STACK`]) that the threaded
+/// VM's 256-slot register window needs for a frame with `base <= 8`
+/// (`grow_fast_window`).
+pub(crate) const FAST_WINDOW_STACK_LEN: usize = 264;
+
 impl Thread {
     /// A stack of the initial size, with nothing on it.
     pub(crate) fn with_basic_stack() -> Thread {
@@ -56,8 +61,10 @@ impl ThreadInner {
     }
 
     /// Shrinks the stack if it is much larger than the part in use
-    /// (`luaD_shrinkstack`). Never shrinks below `min_size`.
+    /// (`luaD_shrinkstack`). Never shrinks below `min_size` (a logical stack
+    /// size, clamped to `max_stack`).
     pub(crate) fn shrink_stack_min(&mut self, max_stack: usize, min_size: usize) {
+        let min_size = min_size.min(max_stack);
         let in_use = (self.live_len() + 1).max(LUA_MINSTACK);
         let max = if in_use > max_stack / 3 {
             max_stack
@@ -80,6 +87,45 @@ impl ThreadInner {
             self.frames.shrink_to(min_frames);
             self.refresh_extra_bytes();
         }
+    }
+
+    /// Shrinks the running thread's stack (`luaD_shrinkstack`) after a
+    /// caught error or a collection. With `keep_window`, a stack that
+    /// already holds the threaded register window keeps at least
+    /// [`FAST_WINDOW_STACK_LEN`] logical slots (clamped to `max_stack`), the
+    /// minimum the collector has always kept: those bytes are already
+    /// counted, and the next fast-path entry does not grow the stack again.
+    /// The headroom of [`EXTRA_STACK`] above the window also keeps frames
+    /// whose base is up to 13 inside it. A smaller stack is never enlarged.
+    ///
+    /// Pass `keep_window = false` under memory pressure (emergency GC or
+    /// recovery from [`Status::Memory`]) so the window can be reclaimed.
+    ///
+    /// [`Status::Memory`]: super::Status::Memory
+    pub(crate) fn shrink_stack_keeping_window(&mut self, max_stack: usize, keep_window: bool) {
+        let min_size = if keep_window && self.stack.len() >= FAST_WINDOW_STACK_LEN {
+            FAST_WINDOW_STACK_LEN
+        } else {
+            0
+        };
+        self.shrink_stack_min(max_stack, min_size);
+    }
+
+    /// [`shrink_stack_keeping_window`](Self::shrink_stack_keeping_window)
+    /// after a protected call caught an error: with `keep_window`, the stack
+    /// also keeps 256 slots above the ones in use, the window of the next
+    /// frame the caller pushes, whose base is at most that. Otherwise an
+    /// error caught in a loop shrank the stack below the window that the
+    /// loop's next call grew back, a `realloc` down and up on every error
+    /// (#159). The collector keeps the smaller minimum: there the larger one
+    /// changed how often a run of the threaded interpreter left it.
+    pub(crate) fn shrink_stack_after_error(&mut self, max_stack: usize, keep_window: bool) {
+        let min_size = if keep_window && self.stack.len() >= FAST_WINDOW_STACK_LEN {
+            FAST_WINDOW_STACK_LEN.max(self.live_len() + 256)
+        } else {
+            0
+        };
+        self.shrink_stack_min(max_stack, min_size);
     }
 
     /// Shrinks the stack if it is much larger than the part in use

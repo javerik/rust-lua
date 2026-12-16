@@ -33,8 +33,10 @@ pub enum ErrorKind {
     /// no message handler runs, and [`Error::traceback`] is `None`.
     ///
     /// Because the limit tracks an estimate of Lua heap bytes with bounded
-    /// overshoot, a real failure of Rust's global allocator elsewhere still
-    /// aborts the process.
+    /// overshoot (measured up to ~2.0x the configured limit during table/string
+    /// growth on `riscv32imc-unknown-none-elf`; see `docs/embedded.md`), a
+    /// real failure of Rust's global allocator elsewhere still aborts the
+    /// process.
     Memory,
     /// A value could not be converted, or a value from another [`Lua`]
     /// state was used.

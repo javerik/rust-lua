@@ -1,5 +1,5 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 654" width="860" height="654" role="img" aria-label="rust-lua 2.0.2 vs. reference Lua 5.5.1 benchmark comparison">
-  <rect x="0.5" y="0.5" width="859" height="653" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 860 918" width="860" height="918" role="img" aria-label="rust-lua 2.1.0 vs. reference Lua 5.5.1 benchmark comparison">
+  <rect x="0.5" y="0.5" width="859" height="917" rx="10" fill="#ffffff" stroke="#e2e8f0"/>
   <style>
     .title { font: 700 18px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #0f172a; }
     .subtitle { font: 400 12.5px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #475569; }
@@ -13,96 +13,140 @@
     .val-fast-geo { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #047857; paint-order: stroke; stroke: #f8fafc; stroke-width: 4px; stroke-linejoin: round; }
     .val-slow { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #b45309; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; }
     .val-slow-geo { font: 700 11.5px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #b45309; paint-order: stroke; stroke: #f8fafc; stroke-width: 4px; stroke-linejoin: round; }
+    .val-jit { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #4338ca; paint-order: stroke; stroke: #ffffff; stroke-width: 4px; stroke-linejoin: round; }
+    .val-jit-geo { font: 700 11px ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace; fill: #4338ca; paint-order: stroke; stroke: #f8fafc; stroke-width: 4px; stroke-linejoin: round; }
     .parity-lbl { font: 600 11px -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif; fill: #334155; }
   </style>
-  <text x="24" y="34" class="title">rust-lua 2.0.2 vs. Reference Lua 5.5.1</text>
-  <text x="24" y="53" class="subtitle">Wall-clock time ratio across 13 workloads (lower is better; 1.00x = Lua 5.5.1, median of 5 runs)</text>
+  <text x="24" y="34" class="title">rust-lua 2.1.0 vs. Reference Lua 5.5.1</text>
+  <text x="24" y="53" class="subtitle">Wall-clock time ratio across 15 workloads (lower is better; 1.00x = Lua 5.5.1, median of 5 runs)</text>
   <rect x="24" y="65" width="12" height="10" rx="2" fill="#059669"/>
-  <text x="42" y="74" class="legend">rust-lua 2.0.2 (≤ 1.00x, faster)</text>
-  <rect x="240" y="65" width="12" height="10" rx="2" fill="#d97706"/>
-  <text x="258" y="74" class="legend">rust-lua 2.0.2 (&gt; 1.00x)</text>
-  <rect x="418" y="65" width="12" height="10" rx="2" fill="#cbd5e1"/>
-  <text x="436" y="74" class="legend">rust-lua 2.0.1</text>
-  <line x1="558" y1="70" x2="574" y2="70" stroke="#334155" stroke-width="1.8" stroke-dasharray="4 3"/>
-  <text x="580" y="74" class="legend">Lua 5.5.1 (1.00x)</text>
-  <rect x="16" y="550" width="828" height="46" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
-  <line x1="148.0" y1="96" x2="148.0" y2="596" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="148.0" y="616" text-anchor="middle" class="axis">0.0x</text>
-  <line x1="306.5" y1="96" x2="306.5" y2="596" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="306.5" y="616" text-anchor="middle" class="axis">0.5x</text>
-  <line x1="623.5" y1="96" x2="623.5" y2="596" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="623.5" y="616" text-anchor="middle" class="axis">1.5x</text>
-  <line x1="782.0" y1="96" x2="782.0" y2="596" stroke="#e2e8f0" stroke-width="1"/>
-  <text x="782.0" y="616" text-anchor="middle" class="axis">2.0x</text>
-  <rect x="148.0" y="100.0" width="184.5" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="111.0" width="179.1" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="134.0" width="261.7" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="145.0" width="253.9" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="168.0" width="250.3" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="179.0" width="254.0" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="202.0" width="248.1" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="213.0" width="260.6" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="236.0" width="286.3" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="247.0" width="284.2" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="270.0" width="319.2" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="281.0" width="316.7" height="13" rx="2.5" fill="#059669"/>
-  <rect x="148.0" y="304.0" width="331.2" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="315.0" width="347.7" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="338.0" width="373.8" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="349.0" width="370.0" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="372.0" width="376.1" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="383.0" width="380.9" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="406.0" width="381.3" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="417.0" width="391.4" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="440.0" width="442.5" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="451.0" width="435.6" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="474.0" width="444.4" height="9" rx="2" fill="#cbd5e1"/>
-  <rect x="148.0" y="485.0" width="439.0" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="519.0" width="469.6" height="13" rx="2.5" fill="#d97706"/>
-  <rect x="148.0" y="559.0" width="315.1" height="10" rx="2" fill="#cbd5e1"/>
-        <rect x="148.0" y="572.0" width="316.1" height="15" rx="3" fill="#059669"/>
-  <line x1="465.0" y1="92" x2="465.0" y2="598" stroke="#334155" stroke-width="1.5" stroke-dasharray="5 3"/>
-  <text x="465.0" y="616" text-anchor="middle" class="parity-lbl">1.00x (Lua 5.5.1)</text>
-  <text x="136" y="117.0" text-anchor="end" class="label">gc</text>
-  <text x="338.5" y="108.0" class="val-old">0.58x</text>
-  <text x="333.1" y="121.5" class="val-fast">0.56x</text>
-  <text x="136" y="151.0" text-anchor="end" class="label">tables</text>
-  <text x="415.7" y="142.0" class="val-old">0.83x</text>
-  <text x="407.9" y="155.5" class="val-fast">0.80x</text>
-  <text x="136" y="185.0" text-anchor="end" class="label">strings</text>
-  <text x="404.3" y="176.0" class="val-old">0.79x</text>
-  <text x="408.0" y="189.5" class="val-fast">0.80x</text>
-  <text x="136" y="219.0" text-anchor="end" class="label">loops</text>
-  <text x="402.1" y="210.0" class="val-old">0.78x</text>
-  <text x="414.6" y="223.5" class="val-fast">0.82x</text>
-  <text x="136" y="253.0" text-anchor="end" class="label">compile</text>
-  <text x="440.3" y="244.0" class="val-old">0.90x</text>
-  <text x="438.2" y="257.5" class="val-fast">0.90x</text>
-  <text x="136" y="287.0" text-anchor="end" class="label">binarytrees</text>
-  <text x="473.2" y="278.0" class="val-old">1.01x</text>
-  <text x="470.7" y="291.5" class="val-fast">1.00x</text>
-  <text x="136" y="321.0" text-anchor="end" class="label">nbody</text>
-  <text x="485.2" y="312.0" class="val-old">1.04x</text>
-  <text x="501.7" y="325.5" class="val-slow">1.10x</text>
-  <text x="136" y="355.0" text-anchor="end" class="label">methods</text>
-  <text x="527.8" y="346.0" class="val-old">1.18x</text>
-  <text x="524.0" y="359.5" class="val-slow">1.17x</text>
-  <text x="136" y="389.0" text-anchor="end" class="label">fib</text>
-  <text x="530.1" y="380.0" class="val-old">1.19x</text>
-  <text x="534.9" y="393.5" class="val-slow">1.20x</text>
-  <text x="136" y="423.0" text-anchor="end" class="label">coroutines</text>
-  <text x="535.3" y="414.0" class="val-old">1.20x</text>
-  <text x="545.4" y="427.5" class="val-slow">1.23x</text>
-  <text x="136" y="457.0" text-anchor="end" class="label">spectralnorm</text>
-  <text x="596.5" y="448.0" class="val-old">1.40x</text>
-  <text x="589.6" y="461.5" class="val-slow">1.37x</text>
-  <text x="136" y="491.0" text-anchor="end" class="label">closures</text>
-  <text x="598.4" y="482.0" class="val-old">1.40x</text>
-  <text x="593.0" y="495.5" class="val-slow">1.38x</text>
-  <text x="136" y="525.0" text-anchor="end" class="label">sort</text>
-  <text x="623.6" y="529.5" class="val-slow">1.48x</text>
-  <text x="136" y="578.0" text-anchor="end" class="label-geo">Geometric mean</text>
-  <text x="469.1" y="567.5" class="val-old">0.99x</text>
-  <text x="470.1" y="583.5" class="val-fast-geo">1.00x (+0%)</text>
-  <text x="840" y="640" text-anchor="end" class="footer">100% safe Rust (unsafe_code = "forbid") · cargo xtask bench --runs 5 --warmup 1</text>
+  <text x="42" y="74" class="legend">rust-lua 2.1.0 (≤ 1.00x, faster)</text>
+  <rect x="222" y="65" width="12" height="10" rx="2" fill="#d97706"/>
+  <text x="240" y="74" class="legend">rust-lua 2.1.0 (&gt; 1.00x)</text>
+  <rect x="379" y="65" width="12" height="10" rx="2" fill="#6366f1"/>
+  <text x="397" y="74" class="legend">rust-lua 2.1.0 + jit</text>
+  <rect x="515" y="65" width="12" height="10" rx="2" fill="#cbd5e1"/>
+  <text x="533" y="74" class="legend">rust-lua 2.0.3</text>
+  <line x1="620" y1="70" x2="636" y2="70" stroke="#334155" stroke-width="1.8" stroke-dasharray="4 3"/>
+  <text x="638" y="74" class="legend">Lua 5.5.1 (1.00x)</text>
+  <rect x="16" y="798" width="828" height="62" rx="6" fill="#f8fafc" stroke="#e2e8f0" stroke-width="1"/>
+  <line x1="148.0" y1="96" x2="148.0" y2="860" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="148.0" y="880" text-anchor="middle" class="axis">0.0x</text>
+  <line x1="306.5" y1="96" x2="306.5" y2="860" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="306.5" y="880" text-anchor="middle" class="axis">0.5x</text>
+  <line x1="623.5" y1="96" x2="623.5" y2="860" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="623.5" y="880" text-anchor="middle" class="axis">1.5x</text>
+  <line x1="782.0" y1="96" x2="782.0" y2="860" stroke="#e2e8f0" stroke-width="1"/>
+  <text x="782.0" y="880" text-anchor="middle" class="axis">2.0x</text>
+  <rect x="148.0" y="100.0" width="186.4" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="111.0" width="177.1" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="127.0" width="172.7" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="146.0" width="252.2" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="157.0" width="245.2" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="173.0" width="241.9" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="192.0" width="257.7" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="203.0" width="249.3" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="219.0" width="176.7" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="238.0" width="255.2" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="249.0" width="250.7" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="265.0" width="187.8" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="295.0" width="258.8" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="311.0" width="212.4" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="330.0" width="286.6" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="341.0" width="286.2" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="357.0" width="286.8" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="376.0" width="370.4" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="387.0" width="287.0" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="403.0" width="294.8" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="422.0" width="343.0" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="433.0" width="305.1" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="449.0" width="283.1" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="468.0" width="307.1" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="479.0" width="316.2" height="13" rx="2.5" fill="#059669"/>
+  <rect x="148.0" y="495.0" width="317.9" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="514.0" width="398.2" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="525.0" width="331.2" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="541.0" width="338.1" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="560.0" width="437.8" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="571.0" width="356.5" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="587.0" width="356.5" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="606.0" width="474.9" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="617.0" width="373.7" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="633.0" width="379.2" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="652.0" width="393.5" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="663.0" width="398.7" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="679.0" width="402.6" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="698.0" width="424.8" height="9" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="709.0" width="420.4" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="725.0" width="405.3" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="755.0" width="429.2" height="13" rx="2.5" fill="#d97706"/>
+  <rect x="148.0" y="771.0" width="428.6" height="11" rx="2" fill="#6366f1"/>
+  <rect x="148.0" y="807.0" width="326.5" height="10" rx="2" fill="#cbd5e1"/>
+  <rect x="148.0" y="820.0" width="299.9" height="15" rx="3" fill="#059669"/>
+  <rect x="148.0" y="838.0" width="284.1" height="13" rx="2.5" fill="#6366f1"/>
+  <line x1="465.0" y1="92" x2="465.0" y2="862" stroke="#334155" stroke-width="1.5" stroke-dasharray="5 3"/>
+  <text x="465.0" y="880" text-anchor="middle" class="parity-lbl">1.00x (Lua 5.5.1)</text>
+  <text x="136" y="123.0" text-anchor="end" class="label">gc</text>
+  <text x="340.4" y="108.0" class="val-old">0.59x</text>
+  <text x="331.1" y="121.5" class="val-fast">0.56x</text>
+  <text x="326.7" y="136.5" class="val-jit">0.54x</text>
+  <text x="136" y="169.0" text-anchor="end" class="label">strings</text>
+  <text x="406.2" y="154.0" class="val-old">0.80x</text>
+  <text x="399.2" y="167.5" class="val-fast">0.77x</text>
+  <text x="395.9" y="182.5" class="val-jit">0.76x</text>
+  <text x="136" y="215.0" text-anchor="end" class="label">loops</text>
+  <text x="411.7" y="200.0" class="val-old">0.81x</text>
+  <text x="403.3" y="213.5" class="val-fast">0.79x</text>
+  <text x="330.7" y="228.5" class="val-jit">0.56x</text>
+  <text x="136" y="261.0" text-anchor="end" class="label">tables</text>
+  <text x="409.2" y="246.0" class="val-old">0.81x</text>
+  <text x="404.7" y="259.5" class="val-fast">0.79x</text>
+  <text x="341.8" y="274.5" class="val-jit">0.59x</text>
+  <text x="136" y="307.0" text-anchor="end" class="label">coroutine_loops</text>
+  <text x="412.8" y="305.5" class="val-fast">0.82x</text>
+  <text x="366.4" y="320.5" class="val-jit">0.67x</text>
+  <text x="136" y="353.0" text-anchor="end" class="label">compile</text>
+  <text x="440.6" y="338.0" class="val-old">0.90x</text>
+  <text x="440.2" y="351.5" class="val-fast">0.90x</text>
+  <text x="440.8" y="366.5" class="val-jit">0.90x</text>
+  <text x="136" y="399.0" text-anchor="end" class="label">methods</text>
+  <text x="524.4" y="384.0" class="val-old">1.17x</text>
+  <text x="441.0" y="397.5" class="val-fast">0.91x</text>
+  <text x="448.8" y="412.5" class="val-jit">0.93x</text>
+  <text x="136" y="445.0" text-anchor="end" class="label">nbody</text>
+  <text x="497.0" y="430.0" class="val-old">1.08x</text>
+  <text x="459.1" y="443.5" class="val-fast">0.96x</text>
+  <text x="437.1" y="458.5" class="val-jit">0.89x</text>
+  <text x="136" y="491.0" text-anchor="end" class="label">binarytrees</text>
+  <text x="461.1" y="476.0" class="val-old">0.97x</text>
+  <text x="470.2" y="489.5" class="val-fast">1.00x</text>
+  <text x="471.9" y="504.5" class="val-jit">1.00x</text>
+  <text x="136" y="537.0" text-anchor="end" class="label">coroutines</text>
+  <text x="552.2" y="522.0" class="val-old">1.26x</text>
+  <text x="485.2" y="535.5" class="val-slow">1.04x</text>
+  <text x="492.1" y="550.5" class="val-jit">1.07x</text>
+  <text x="136" y="583.0" text-anchor="end" class="label">closures</text>
+  <text x="591.8" y="568.0" class="val-old">1.38x</text>
+  <text x="510.5" y="581.5" class="val-slow">1.12x</text>
+  <text x="510.5" y="596.5" class="val-jit">1.12x</text>
+  <text x="136" y="629.0" text-anchor="end" class="label">sort</text>
+  <text x="628.9" y="614.0" class="val-old">1.50x</text>
+  <text x="527.7" y="627.5" class="val-slow">1.18x</text>
+  <text x="533.2" y="642.5" class="val-jit">1.20x</text>
+  <text x="136" y="675.0" text-anchor="end" class="label">fib</text>
+  <text x="547.5" y="660.0" class="val-old">1.24x</text>
+  <text x="552.7" y="673.5" class="val-slow">1.26x</text>
+  <text x="556.6" y="688.5" class="val-jit">1.27x</text>
+  <text x="136" y="721.0" text-anchor="end" class="label">spectralnorm</text>
+  <text x="578.8" y="706.0" class="val-old">1.34x</text>
+  <text x="574.4" y="719.5" class="val-slow">1.33x</text>
+  <text x="559.3" y="734.5" class="val-jit">1.28x</text>
+  <text x="136" y="767.0" text-anchor="end" class="label">callbacks</text>
+  <text x="583.2" y="765.5" class="val-slow">1.35x</text>
+  <text x="582.6" y="780.5" class="val-jit">1.35x</text>
+  <text x="136" y="834.0" text-anchor="end" class="label-geo">Geometric mean</text>
+  <text x="480.5" y="815.5" class="val-old">1.03x</text>
+  <text x="453.9" y="831.5" class="val-fast-geo">0.95x (-8%)</text>
+  <text x="438.1" y="848.5" class="val-jit-geo">0.90x (-5% vs. default)</text>
+  <text x="840" y="904" text-anchor="end" class="footer">100% safe Rust (unsafe_code = "forbid") · cargo xtask bench --runs 5 --warmup 1 [--features jit]</text>
 </svg>

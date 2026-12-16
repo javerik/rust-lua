@@ -1,0 +1,46 @@
+{
+  "features": null,
+  "function_alignment": 64,
+  "geometric_mean_limit_ratio": null,
+  "geometric_mean_ratio": 0.042985672628572176,
+  "memory_limit": null,
+  "reference": "luallaby 0.1.0",
+  "runs": 5,
+  "rust_lua": "rust-lua 2.1.0 (Lua 5.5.1)",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "warmup": 1,
+  "workloads": [
+    {
+      "description": "Allocation churn: short-lived tables and strings keep the collector busy.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "gc",
+      "ratio": 0.04298567262857218,
+      "reference": {
+        "error": null,
+        "median_s": 11.552561252,
+        "min_s": 11.442215556,
+        "samples_s": [
+          11.652923091,
+          11.45744619,
+          11.552561252,
+          11.582286344,
+          11.442215556
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.496594616,
+        "min_s": 0.48298521,
+        "samples_s": [
+          0.48298521,
+          0.496850176,
+          0.496594616,
+          0.496260132,
+          0.506818556
+        ]
+      },
+      "rust_lua_limited": null
+    }
+  ]
+}

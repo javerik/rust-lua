@@ -30,7 +30,7 @@ pub use builder::LuaBuilder;
 pub use convert::{FromLua, FromLuaMulti, IntoLua, IntoLuaMulti};
 pub use error::{Error, ErrorKind};
 pub use userdata::{AnyUserData, UserData, UserDataMethods};
-pub use value::{Function, Table, Value};
+pub use value::{Function, Table, Thread, Value};
 
 /// A standard library that a [`Lua`] state can open.
 ///
@@ -696,8 +696,11 @@ impl Lua {
     /// This is the same estimate enforced by
     /// [`LuaBuilder::memory_limit`] (and reported in KiB by
     /// `collectgarbage("count")`). It does not include arena slab overhead,
-    /// so true process heap usage can exceed it by a bounded margin, and a
-    /// real failure of the global allocator still aborts.
+    /// `Vec` doubling transients, or allocator metadata, so true process heap
+    /// usage exceeds it by a bounded margin (measured on
+    /// `riscv32imc-unknown-none-elf` at ~1.9x at rest and up to ~2.0x of the
+    /// configured limit under growth spikes; see `docs/embedded.md`). A real
+    /// failure of the global allocator still aborts.
     ///
     /// ```
     /// use rust_lua::Lua;

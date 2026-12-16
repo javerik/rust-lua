@@ -394,8 +394,19 @@ const RANLIMIT: u32 = 100;
 /// reserved stack space), with `__index` (`lua_geti(L, 1, i)`).
 #[inline]
 fn geti_sort(state: &mut State, t: Value, i: u32) -> Result<(), LuaError> {
-    let v = state.get_i(t, i64::from(i))?;
     let top = state.thread.top;
+    // Place a split array hit directly in its reserved sort stack slot.
+    if let Value::Table(h) = t {
+        if state
+            .heap
+            .get(h)?
+            .array_get_int_with(i64::from(i), |v| state.thread.stack[top] = v)
+        {
+            state.thread.top = top + 1;
+            return Ok(());
+        }
+    }
+    let v = state.get_i(t, i64::from(i))?;
     state.thread.stack[top] = v;
     state.thread.top = top + 1;
     Ok(())
@@ -422,10 +433,8 @@ fn sort_comp(state: &mut State, comp: Value, a: usize, b: usize) -> Result<bool,
         };
     }
     let func = state.thread.top;
-    let stack = &mut state.thread.stack;
-    stack[func] = comp;
-    stack[func + 1] = va;
-    stack[func + 2] = vb;
+    // One bounds check for the three slots (`sort` reserved them).
+    state.thread.stack[func..func + 3].copy_from_slice(&[comp, va, vb]);
     state.thread.top = func + 3;
     state.call_noyield(func, 1)?;
     let res = truthy(state.thread.stack[func]);

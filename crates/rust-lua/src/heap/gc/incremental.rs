@@ -470,6 +470,7 @@ mod tests {
             threads: &[],
             extra: &[],
             running: None,
+            shrink_stack_max: None,
         }
     }
 

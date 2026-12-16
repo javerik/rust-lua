@@ -1,0 +1,334 @@
+{
+  "features": null,
+  "function_alignment": 64,
+  "geometric_mean_limit_ratio": null,
+  "geometric_mean_ratio": 0.05936099564412333,
+  "memory_limit": null,
+  "reference": "luallaby 0.1.0",
+  "runs": 5,
+  "rust_lua": "rust-lua 2.1.0 (Lua 5.5.1)",
+  "rustc": "rustc 1.99.1 (58cf8f9c3 2026-10-13)",
+  "warmup": 1,
+  "workloads": [
+    {
+      "description": "Binary trees: many small tables and recursive traversal.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "binarytrees",
+      "ratio": 0.050106322213437735,
+      "reference": {
+        "error": null,
+        "median_s": 19.016017299,
+        "min_s": 18.90536617,
+        "samples_s": [
+          19.051814057,
+          19.016017299,
+          18.90536617,
+          19.389640867,
+          18.926104546
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.95282269,
+        "min_s": 0.939784738,
+        "samples_s": [
+          0.939784738,
+          0.948069891,
+          0.978465497,
+          0.95282269,
+          0.973467431
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Closures: creation, upvalues, composition and `pcall`.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "closures",
+      "ratio": 0.07376049262811282,
+      "reference": {
+        "error": null,
+        "median_s": 5.371439776,
+        "min_s": 5.310098716,
+        "samples_s": [
+          5.371439776,
+          5.310098716,
+          5.516619773,
+          5.322681044,
+          5.413056819
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.396200044,
+        "min_s": 0.391781541,
+        "samples_s": [
+          0.396479588,
+          0.406491738,
+          0.395548591,
+          0.396200044,
+          0.391781541
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Loops inside coroutines (#118): a script run inside `coroutine.wrap`, as",
+      "error": null,
+      "limit_ratio": null,
+      "name": "coroutine_loops",
+      "ratio": 0.10286509102297527,
+      "reference": {
+        "error": null,
+        "median_s": 6.275195118,
+        "min_s": 6.25544818,
+        "samples_s": [
+          6.25544818,
+          6.46043534,
+          6.275195118,
+          6.32796221,
+          6.262269462
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.645498517,
+        "min_s": 0.64006836,
+        "samples_s": [
+          0.643372125,
+          0.646799214,
+          0.645498517,
+          0.651381739,
+          0.64006836
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Coroutines: resume/yield ping-pong, generators and short-lived coroutines.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "coroutines",
+      "ratio": 0.10223742246886873,
+      "reference": {
+        "error": null,
+        "median_s": 5.583336886,
+        "min_s": 5.52199039,
+        "samples_s": [
+          5.639384915,
+          5.52199039,
+          5.583336886,
+          5.632071654,
+          5.54744393
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.570825972,
+        "min_s": 0.565134977,
+        "samples_s": [
+          0.579403591,
+          0.565134977,
+          0.570825972,
+          0.582738721,
+          0.567069348
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Recursive Lua-to-Lua calls.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "fib",
+      "ratio": 0.05033091117517226,
+      "reference": {
+        "error": null,
+        "median_s": 15.041421153,
+        "min_s": 15.010804711,
+        "samples_s": [
+          15.183042795,
+          15.041421153,
+          15.068817463,
+          15.010804711,
+          15.019757821
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.757048432,
+        "min_s": 0.749231901,
+        "samples_s": [
+          0.749231901,
+          0.757048432,
+          0.757452626,
+          0.776078502,
+          0.749988422
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Numeric `for` and `while` loops with integer, float and bitwise arithmetic.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "loops",
+      "ratio": 0.04135370215843503,
+      "reference": {
+        "error": null,
+        "median_s": 28.446374027,
+        "min_s": 28.137007344,
+        "samples_s": [
+          28.745397827,
+          28.446374027,
+          28.979986361,
+          28.137007344,
+          28.417559221
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 1.176362879,
+        "min_s": 1.163517953,
+        "samples_s": [
+          1.176362879,
+          1.163517953,
+          1.177231344,
+          1.167545552,
+          1.197906854
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Objects: metatables, `__index` chains, method calls, `__add` and `__eq`.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "methods",
+      "ratio": 0.04980905700389568,
+      "reference": {
+        "error": null,
+        "median_s": 13.537496021,
+        "min_s": 13.383668929,
+        "samples_s": [
+          13.383668929,
+          13.559047706,
+          13.537496021,
+          13.405720368,
+          13.551925642
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.674289911,
+        "min_s": 0.67127381,
+        "samples_s": [
+          0.679705477,
+          0.706431997,
+          0.674289911,
+          0.673637768,
+          0.67127381
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "N-body simulation: float arithmetic on table fields.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "nbody",
+      "ratio": 0.03411269081389313,
+      "reference": {
+        "error": null,
+        "median_s": 29.357773342,
+        "min_s": 28.889822344,
+        "samples_s": [
+          29.41367572,
+          29.357773342,
+          28.956731332,
+          28.889822344,
+          29.405676651
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 1.001472645,
+        "min_s": 0.987819216,
+        "samples_s": [
+          1.015829692,
+          0.987819216,
+          0.989962927,
+          1.014544448,
+          1.001472645
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "`table.sort` with a Lua comparator (a Rust-to-Lua call per comparison) and with the default `<`.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "sort",
+      "ratio": 0.08441181045071622,
+      "reference": {
+        "error": null,
+        "median_s": 10.831612059,
+        "min_s": 10.75123382,
+        "samples_s": [
+          10.75123382,
+          11.139324063,
+          10.863564062,
+          10.752064213,
+          10.831612059
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 0.914315984,
+        "min_s": 0.906395894,
+        "samples_s": [
+          0.914315984,
+          0.909517333,
+          0.906395894,
+          0.922794819,
+          0.943215463
+        ]
+      },
+      "rust_lua_limited": null
+    },
+    {
+      "description": "Spectral norm: nested loops, float arithmetic and array reads.",
+      "error": null,
+      "limit_ratio": null,
+      "name": "spectralnorm",
+      "ratio": 0.04682101489200921,
+      "reference": {
+        "error": null,
+        "median_s": 30.403115701,
+        "min_s": 29.989536613,
+        "samples_s": [
+          29.989536613,
+          30.447040441,
+          30.12605375,
+          30.403115701,
+          30.466690204
+        ]
+      },
+      "rust_lua": {
+        "error": null,
+        "median_s": 1.4235047330000001,
+        "min_s": 1.397650805,
+        "samples_s": [
+          1.4235047330000001,
+          1.427943095,
+          1.415306895,
+          1.4308984790000001,
+          1.397650805
+        ]
+      },
+      "rust_lua_limited": null
+    }
+  ]
+}

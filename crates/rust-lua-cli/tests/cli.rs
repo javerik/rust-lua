@@ -100,7 +100,7 @@ fn temp_dir() -> PathBuf {
 }
 
 /// The version line, which `-v`, `-i` and the interactive mode print.
-const VERSION: &str = "rust-lua 2.0.2 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
+const VERSION: &str = "rust-lua 2.1.0 (Lua 5.5.1)  Copyright (C) 1994-2026 Lua.org, PUC-Rio\n";
 
 /// The usage message of `print_usage` with `rust-lua` as the program name.
 const USAGE: &str = "usage: rust-lua [options] [script [args]]
@@ -172,6 +172,61 @@ fn bad_options_print_the_usage() {
         format!("rust-lua: unrecognized option '--x'\n{USAGE}")
     );
     assert_eq!(output.code, 1);
+}
+
+/// `--tui` (not a `lua.c` option) counts only as the first argument; elsewhere it is an
+/// unknown option, as in `lua5.5`.
+#[test]
+fn tui_is_an_unknown_option_after_the_first_argument() {
+    let output = run(&["-v", "--tui"], "");
+    assert_eq!(output.stdout, "");
+    assert_eq!(
+        output.stderr,
+        format!("rust-lua: unrecognized option '--tui'\n{USAGE}")
+    );
+    assert_eq!(output.code, 1);
+}
+
+/// The full-screen interface needs a terminal on standard input and output; the tests pipe
+/// both. The options after `--tui` are still checked first.
+#[cfg(feature = "tui")]
+#[test]
+fn tui_needs_a_terminal() {
+    let output = run(&["--tui", "-e", "print(1)"], "");
+    assert_eq!(
+        output,
+        Output {
+            stdout: String::new(),
+            stderr: "rust-lua: --tui needs a terminal\n".to_string(),
+            code: 1,
+        }
+    );
+
+    let output = run(&["--tui", "-Z"], "");
+    assert_eq!(
+        output.stderr,
+        format!("rust-lua: unrecognized option '-Z'\n{USAGE}")
+    );
+    assert_eq!(output.code, 1);
+}
+
+/// Without the `tui` feature, `--tui` is the usage error of an unknown option, plus the
+/// reason (`cargo xtask ci test` runs this in its build without default features).
+#[cfg(not(feature = "tui"))]
+#[test]
+fn tui_needs_the_tui_feature() {
+    let output = run(&["--tui", "-e", "print(1)"], "");
+    assert_eq!(
+        output,
+        Output {
+            stdout: String::new(),
+            stderr: format!(
+                "rust-lua: unrecognized option '--tui'\n{USAGE}\
+                 rust-lua: built without TUI support (the 'tui' feature)\n"
+            ),
+            code: 1,
+        }
+    );
 }
 
 #[test]

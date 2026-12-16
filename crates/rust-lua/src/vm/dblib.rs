@@ -68,9 +68,19 @@ pub(super) fn open(state: &mut State) {
 
 /// An optional thread as the first argument (`getthread`): the thread and
 /// the number of arguments before the others (1 with a thread, else 0).
-fn get_thread(state: &State) -> (Gc<Thread>, usize) {
+fn get_thread(state: &mut State) -> (Gc<Thread>, usize) {
     match state.arg(1) {
-        Value::Thread(co) if !state.arg_missing(1) => (co, 1),
+        Value::Thread(co) if !state.arg_missing(1) => {
+            #[cfg(all(
+                not(debug_assertions),
+                not(feature = "opcode-stats"),
+                feature = "lib-coroutine"
+            ))]
+            if co != state.thread_ref && !state.flat_resumes.is_empty() {
+                state.materialize_flat_frame(co);
+            }
+            (co, 1)
+        }
         _ => (state.thread_ref, 0),
     }
 }
@@ -622,6 +632,8 @@ fn db_upvaluejoin(state: &mut State) -> Result<usize, LuaError> {
     };
     let uv = state.heap.get(f2)?.upvals[(n2 - 1) as usize];
     state.heap.join_upvalue(f1, n1 as usize, uv)?;
+    #[cfg(not(feature = "opcode-stats"))]
+    state.clear_closure_cache();
     Ok(0)
 }
 
